@@ -355,6 +355,7 @@ class SectionBody(BaseModel):
 class AboutBody(BaseModel):
     name: str = Field("", max_length=100)
     tagline: str = Field("", max_length=200)
+    photo: str = Field("", max_length=400000)  # a data:image/... URI (the app shrinks it) or an https link
     sections: list[SectionBody] = Field(default_factory=list, max_length=30)
 
 
@@ -362,6 +363,8 @@ class AboutBody(BaseModel):
 def save_about(body: AboutBody, authorization: str | None = Header(None)):
     """Replaces the whole About Developer page."""
     require_admin(authorization)
+    if body.photo and not body.photo.startswith(("data:image/", "https://", "http://")):
+        raise HTTPException(400, "The photo must be an image.")
     for sec in body.sections:
         for link in sec.links:
             if not link.url.lower().startswith(("http://", "https://")):

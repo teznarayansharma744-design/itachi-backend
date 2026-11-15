@@ -40,7 +40,7 @@ def health():
 
 # ---------- About developer (public, edited from the admin panel) ----------
 
-DEFAULT_ABOUT = {"name": "Itachi Universe", "tagline": "", "sections": []}
+DEFAULT_ABOUT = {"name": "Itachi Universe", "tagline": "", "photo": "", "sections": []}
 
 
 @app.get("/about")
