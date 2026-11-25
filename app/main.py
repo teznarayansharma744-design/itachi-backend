@@ -135,6 +135,16 @@ def me(authorization: str | None = Header(None)):
 
 # ---------- Catalog ----------
 
+def _pub_lecture(l) -> dict:
+    return {
+        "id": l.id,
+        "title": l.title,
+        "has_video": bool(l.video_url or l.video_msg_id),
+        "has_pdf": bool(l.pdf_url or l.pdf_msg_id),
+        "free": l.free,
+    }
+
+
 @app.get("/catalog")
 def catalog(authorization: str | None = Header(None)):
     """Everything is listed for everyone. Locked items are blocked at /media."""
@@ -143,9 +153,11 @@ def catalog(authorization: str | None = Header(None)):
         batches = db.scalars(
             select(Batch)
             .options(
+                selectinload(Batch.lectures),
+                selectinload(Batch.subjects).selectinload(Subject.lectures),
                 selectinload(Batch.subjects)
                 .selectinload(Subject.units)
-                .selectinload(Unit.lectures)
+                .selectinload(Unit.lectures),
             )
             .order_by(Batch.id)
         ).all()
@@ -155,24 +167,17 @@ def catalog(authorization: str | None = Header(None)):
                 {
                     "id": b.id,
                     "name": b.name,
+                    "lectures": [_pub_lecture(l) for l in b.lectures],
                     "subjects": [
                         {
                             "id": s.id,
                             "name": s.name,
+                            "lectures": [_pub_lecture(l) for l in s.lectures],
                             "units": [
                                 {
                                     "id": u.id,
                                     "name": u.name,
-                                    "lectures": [
-                                        {
-                                            "id": l.id,
-                                            "title": l.title,
-                                            "has_video": bool(l.video_url or l.video_msg_id),
-                                            "has_pdf": bool(l.pdf_url or l.pdf_msg_id),
-                                            "free": l.free,
-                                        }
-                                        for l in u.lectures
-                                    ],
+                                    "lectures": [_pub_lecture(l) for l in u.lectures],
                                 }
                                 for u in s.units
                             ],

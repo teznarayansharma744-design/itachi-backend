@@ -265,10 +265,12 @@ def content(authorization: str | None = Header(None)):
             {
                 "id": b.id,
                 "name": b.name,
+                "lectures": [_lecture_dict(l) for l in b.lectures],
                 "subjects": [
                     {
                         "id": s.id,
                         "name": s.name,
+                        "lectures": [_lecture_dict(l) for l in s.lectures],
                         "units": [
                             {
                                 "id": u.id,
@@ -290,7 +292,10 @@ class LectureBody(BaseModel):
     video_url: str = ""
     pdf_url: str = ""
     free: bool = False
-    unit_id: int | None = None  # needed when creating
+    # when creating, give exactly one folder: a unit, a subject, or a batch
+    unit_id: int | None = None
+    subject_id: int | None = None
+    batch_id: int | None = None
 
 
 @router.post("/lectures")
@@ -300,10 +305,18 @@ def add_lecture(body: LectureBody, authorization: str | None = Header(None)):
     if not video and not pdf:
         raise HTTPException(400, "Add a video link, a PDF link, or both.")
     with SessionLocal() as db:
-        if body.unit_id is None or not db.get(Unit, body.unit_id):
+        given = [x for x in (body.unit_id, body.subject_id, body.batch_id) if x is not None]
+        if len(given) != 1:
+            raise HTTPException(400, "Choose one folder for the lecture.")
+        if body.unit_id is not None and not db.get(Unit, body.unit_id):
             raise HTTPException(400, "Unit not found.")
+        if body.subject_id is not None and not db.get(Subject, body.subject_id):
+            raise HTTPException(400, "Subject not found.")
+        if body.batch_id is not None and not db.get(Batch, body.batch_id):
+            raise HTTPException(400, "Batch not found.")
         lec = Lecture(
-            unit_id=body.unit_id, title=body.title.strip(), video_url=video, pdf_url=pdf, free=body.free
+            unit_id=body.unit_id, subject_id=body.subject_id, batch_id=body.batch_id,
+            title=body.title.strip(), video_url=video, pdf_url=pdf, free=body.free,
         )
         db.add(lec)
         db.commit()

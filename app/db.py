@@ -55,6 +55,10 @@ class Batch(Base):
     subjects: Mapped[List["Subject"]] = relationship(
         cascade="all, delete-orphan", order_by="Subject.id"
     )
+    # lectures placed straight into the batch (no subject / unit)
+    lectures: Mapped[List["Lecture"]] = relationship(
+        cascade="all, delete-orphan", order_by="Lecture.id", foreign_keys="Lecture.batch_id"
+    )
 
 
 class Subject(Base):
@@ -65,6 +69,10 @@ class Subject(Base):
     units: Mapped[List["Unit"]] = relationship(
         cascade="all, delete-orphan", order_by="Unit.id"
     )
+    # lectures placed straight into the subject (no unit)
+    lectures: Mapped[List["Lecture"]] = relationship(
+        cascade="all, delete-orphan", order_by="Lecture.id", foreign_keys="Lecture.subject_id"
+    )
 
 
 class Unit(Base):
@@ -73,7 +81,7 @@ class Unit(Base):
     subject_id: Mapped[int] = mapped_column(ForeignKey("subjects.id"))
     name: Mapped[str] = mapped_column(String(200))
     lectures: Mapped[List["Lecture"]] = relationship(
-        cascade="all, delete-orphan", order_by="Lecture.id"
+        cascade="all, delete-orphan", order_by="Lecture.id", foreign_keys="Lecture.unit_id"
     )
 
 
@@ -83,7 +91,10 @@ class Lecture(Base):
 
     __tablename__ = "lectures"
     id: Mapped[int] = mapped_column(primary_key=True)
-    unit_id: Mapped[int] = mapped_column(ForeignKey("units.id"))
+    # A lecture lives in exactly one folder: a unit, a subject or straight in a batch.
+    unit_id: Mapped[Optional[int]] = mapped_column(ForeignKey("units.id"), nullable=True)
+    subject_id: Mapped[Optional[int]] = mapped_column(ForeignKey("subjects.id"), nullable=True)
+    batch_id: Mapped[Optional[int]] = mapped_column(ForeignKey("batches.id"), nullable=True)
     title: Mapped[str] = mapped_column(String(300))
     video_msg_id: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
     pdf_msg_id: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
@@ -163,3 +174,9 @@ def init_db() -> None:
         for col in ("video_url", "pdf_url"):
             if col not in have:
                 conn.execute(text(f"ALTER TABLE lectures ADD COLUMN {col} VARCHAR(2000)"))
+        if "subject_id" not in have:
+            conn.execute(text("ALTER TABLE lectures ADD COLUMN subject_id INTEGER REFERENCES subjects(id)"))
+        if "batch_id" not in have:
+            conn.execute(text("ALTER TABLE lectures ADD COLUMN batch_id INTEGER REFERENCES batches(id)"))
+        if engine.dialect.name == "postgresql":  # a lecture may now live outside a unit
+            conn.execute(text("ALTER TABLE lectures ALTER COLUMN unit_id DROP NOT NULL"))
