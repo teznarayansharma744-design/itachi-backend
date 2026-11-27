@@ -57,6 +57,7 @@ def _key_dict(k: Key) -> dict:
 
 class LoginBody(BaseModel):
     password: str
+    device_id: str = ""
 
 
 @router.post("/login")
@@ -71,6 +72,8 @@ def login(body: LoginBody, request: Request):
         raise HTTPException(503, "ADMIN_PASSWORD is not set on the server.")
     if not hmac.compare_digest(body.password.encode(), config.ADMIN_PASSWORD.encode()):
         raise HTTPException(401, "Wrong password.")
+    if "*" not in config.ADMIN_DEVICE_IDS and (body.device_id or "").strip().upper() not in config.ADMIN_DEVICE_IDS:
+        raise HTTPException(403, "Admin login is not allowed on this device.")
     return {"token": make_admin_token(config.SECRET_KEY, config.ADMIN_TOKEN_DAYS)}
 
 

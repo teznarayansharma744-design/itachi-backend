@@ -23,7 +23,13 @@ ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
 
 # How long an app login token stays valid. The key's own expiry is checked too.
 TOKEN_DAYS = 3650  # the key row in the database decides validity, the token must not expire sooner
-ADMIN_TOKEN_DAYS = 7
+ADMIN_TOKEN_DAYS = 3650  # the app renews it quietly anyway, so the owner is never logged out
+
+# Phones (Device IDs from Settings) that may open the admin panel. "*" = any phone.
+# Override on Render with ADMIN_DEVICE_IDS=ID1,ID2
+ADMIN_DEVICE_IDS = {
+    x.strip().upper() for x in os.environ.get("ADMIN_DEVICE_IDS", "GEXN-QQFF-U2VE").split(",") if x.strip()
+}
 
 # ---- Paid keys sold through a Telegram shop bot (all optional) ----
 # A SEPARATE bot made in @BotFather. It runs on the server through a webhook, so it
