@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 from typing import List, Optional
 
-from sqlalchemy import BigInteger, Boolean, DateTime, ForeignKey, String, Text, create_engine, inspect, text
+from sqlalchemy import BigInteger, Boolean, DateTime, ForeignKey, Integer, String, Text, create_engine, inspect, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import (
     DeclarativeBase,
@@ -103,6 +103,8 @@ class Lecture(Base):
     video_url: Mapped[Optional[str]] = mapped_column(String(2000), nullable=True)
     pdf_url: Mapped[Optional[str]] = mapped_column(String(2000), nullable=True)
     free: Mapped[bool] = mapped_column(Boolean, default=False)
+    # Length of the video in seconds (filled in by the first premium student who plays it).
+    duration: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
 
 
 class Key(Base):
@@ -174,6 +176,8 @@ def init_db() -> None:
         for col in ("video_url", "pdf_url"):
             if col not in have:
                 conn.execute(text(f"ALTER TABLE lectures ADD COLUMN {col} VARCHAR(2000)"))
+        if "duration" not in have:
+            conn.execute(text("ALTER TABLE lectures ADD COLUMN duration INTEGER"))
         if "subject_id" not in have:
             conn.execute(text("ALTER TABLE lectures ADD COLUMN subject_id INTEGER REFERENCES subjects(id)"))
         if "batch_id" not in have:

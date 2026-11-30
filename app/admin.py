@@ -256,6 +256,7 @@ def _lecture_dict(l: Lecture) -> dict:
         "has_video": bool(l.video_url or l.video_msg_id),
         "has_pdf": bool(l.pdf_url or l.pdf_msg_id),
         "free": bool(l.free),
+        "duration": l.duration or 0,
     }
 
 

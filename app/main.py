@@ -142,6 +142,7 @@ def _pub_lecture(l) -> dict:
         "has_video": bool(l.video_url or l.video_msg_id),
         "has_pdf": bool(l.pdf_url or l.pdf_msg_id),
         "free": l.free,
+        "duration": l.duration or 0,
     }
 
 
@@ -219,6 +220,43 @@ def play(lecture_id: int, kind: str, authorization: str | None = Header(None)):
         return {"kind": "link", "url": url} if url else {"kind": "stream"}
 
 
+class DurationBody(BaseModel):
+    seconds: int
+
+
+@app.post("/lectures/{lecture_id}/duration")
+def set_duration(lecture_id: int, body: DurationBody, authorization: str | None = Header(None)):
+    """A premium student's app reports the video length once; it is only stored if still unknown."""
+    if not 1 <= body.seconds <= 24 * 3600:
+        raise HTTPException(400, "Bad length.")
+    with SessionLocal() as db:
+        if premium_key(db, authorization) is None:
+            raise HTTPException(403, "Premium required.")
+        lec = db.get(Lecture, lecture_id)
+        if lec and not lec.duration:
+            lec.duration = body.seconds
+            db.commit()
+    return {"ok": True}
+
+
+def _youtube_thumb(url: str) -> bytes | None:
+    """Fetches the public YouTube thumbnail on the server, so the app never sees the video link."""
+    import re
+    import urllib.request
+    m = re.search(r"(?:youtu\.be/|[?&]v=|/embed/|/shorts/|/live/)([A-Za-z0-9_-]{11})", url or "")
+    if not m:
+        return None
+    for name in ("hqdefault", "mqdefault"):
+        try:
+            req = urllib.request.Request(f"https://i.ytimg.com/vi/{m.group(1)}/{name}.jpg",
+                                         headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=8) as r:
+                return r.read()
+        except Exception:
+            continue
+    return None
+
+
 # ---------- Media streaming (files stored in the Telegram channel) ----------
 
 @app.get("/media/{lecture_id}/{kind}")
@@ -236,6 +274,12 @@ async def media(
         if not lec:
             raise HTTPException(404, "Lecture not found.")
         msg_id = {"video": lec.video_msg_id, "pdf": lec.pdf_msg_id}.get(kind)
+        if kind == "thumb" and lec.video_url and not lec.thumb_msg_id:
+            from starlette.concurrency import run_in_threadpool
+            yt = await run_in_threadpool(_youtube_thumb, lec.video_url)
+            if not yt:
+                raise HTTPException(404, "No thumbnail.")
+            return Response(yt, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=604800"})
         if kind == "thumb":
             msg_id = lec.thumb_msg_id or lec.video_msg_id
         if not msg_id:
