@@ -261,18 +261,36 @@ def _fill_durations(todo: list[tuple[int, str]]) -> None:
     import re
     import urllib.request
     for lec_id, vid in todo:
-        try:
-            req = urllib.request.Request(f"https://www.youtube.com/watch?v={vid}",
-                                         headers={"User-Agent": "Mozilla/5.0", "Accept-Language": "en",
-                                                  "Cookie": "CONSENT=YES+1"})
+        secs = 0
+        try:   # 1) the app-style player API: small answer, works from servers most of the time
+            import json
+            body = json.dumps({"videoId": vid, "contentCheckOk": True, "racyCheckOk": True,
+                               "context": {"client": {"clientName": "ANDROID", "clientVersion": "19.09.37",
+                                                      "androidSdkVersion": 30, "hl": "en", "gl": "IN"}}}).encode()
+            req = urllib.request.Request("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", data=body,
+                                         headers={"Content-Type": "application/json",
+                                                  "User-Agent": "com.google.android.youtube/19.09.37 (Linux; U; Android 11) gzip"})
             with urllib.request.urlopen(req, timeout=10) as r:
-                page = r.read(900_000).decode("utf-8", "ignore")
-            m = re.search(r'"lengthSeconds":"(\d+)"', page)
-            if m and int(m.group(1)) > 0:
+                secs = int(json.loads(r.read().decode("utf-8", "ignore")).get("videoDetails", {}).get("lengthSeconds") or 0)
+        except Exception:
+            secs = 0
+        if not secs:
+            try:   # 2) read it off the watch page
+                req = urllib.request.Request(f"https://www.youtube.com/watch?v={vid}",
+                                             headers={"User-Agent": "Mozilla/5.0", "Accept-Language": "en",
+                                                      "Cookie": "CONSENT=YES+1"})
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    page = r.read(900_000).decode("utf-8", "ignore")
+                m = re.search(r'"lengthSeconds":"(\d+)"', page)
+                secs = int(m.group(1)) if m else 0
+            except Exception:
+                secs = 0
+        try:
+            if secs > 0:
                 with SessionLocal() as db:
                     lec = db.get(Lecture, lec_id)
                     if lec and not lec.duration:
-                        lec.duration = int(m.group(1))
+                        lec.duration = secs
                         db.commit()
         except Exception:
             pass
