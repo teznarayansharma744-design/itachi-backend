@@ -162,6 +162,14 @@ def catalog(authorization: str | None = Header(None)):
             )
             .order_by(Batch.id)
         ).all()
+        _all = []
+        for b in batches:
+            _all += list(b.lectures)
+            for s_ in b.subjects:
+                _all += list(s_.lectures)
+                for u_ in s_.units:
+                    _all += list(u_.lectures)
+        _queue_durations(_all)   # fills missing YouTube lengths in the background
         return {
             "premium": premium,
             "batches": [
@@ -239,6 +247,53 @@ def set_duration(lecture_id: int, body: DurationBody, authorization: str | None 
     return {"ok": True}
 
 
+_filling: set = set()
+
+
+def _youtube_id(url: str) -> str | None:
+    import re
+    m = re.search(r"(?:youtu\.be/|[?&]v=|/embed/|/shorts/|/live/)([A-Za-z0-9_-]{11})", url or "")
+    return m.group(1) if m else None
+
+
+def _fill_durations(todo: list[tuple[int, str]]) -> None:
+    """Background: reads each YouTube page once for its length and stores it, so cards can show the duration."""
+    import re
+    import urllib.request
+    for lec_id, vid in todo:
+        try:
+            req = urllib.request.Request(f"https://www.youtube.com/watch?v={vid}",
+                                         headers={"User-Agent": "Mozilla/5.0", "Accept-Language": "en",
+                                                  "Cookie": "CONSENT=YES+1"})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                page = r.read(900_000).decode("utf-8", "ignore")
+            m = re.search(r'"lengthSeconds":"(\d+)"', page)
+            if m and int(m.group(1)) > 0:
+                with SessionLocal() as db:
+                    lec = db.get(Lecture, lec_id)
+                    if lec and not lec.duration:
+                        lec.duration = int(m.group(1))
+                        db.commit()
+        except Exception:
+            pass
+        finally:
+            _filling.discard(lec_id)
+
+
+def _queue_durations(lectures) -> None:
+    import threading
+    todo = []
+    for l in lectures:
+        if l.duration or not l.video_url or l.id in _filling:
+            continue
+        vid = _youtube_id(l.video_url)
+        if vid and len(todo) < 40:
+            _filling.add(l.id)
+            todo.append((l.id, vid))
+    if todo:
+        threading.Thread(target=_fill_durations, args=(todo,), daemon=True).start()
+
+
 def _youtube_thumb(url: str) -> bytes | None:
     """Fetches the public YouTube thumbnail on the server, so the app never sees the video link."""
     import re
@@ -246,7 +301,7 @@ def _youtube_thumb(url: str) -> bytes | None:
     m = re.search(r"(?:youtu\.be/|[?&]v=|/embed/|/shorts/|/live/)([A-Za-z0-9_-]{11})", url or "")
     if not m:
         return None
-    for name in ("hqdefault", "mqdefault"):
+    for name in ("mqdefault",):   # 16:9 without the black bars that hqdefault has
         try:
             req = urllib.request.Request(f"https://i.ytimg.com/vi/{m.group(1)}/{name}.jpg",
                                          headers={"User-Agent": "Mozilla/5.0"})
