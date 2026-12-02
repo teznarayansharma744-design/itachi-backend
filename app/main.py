@@ -97,7 +97,6 @@ def _too_many_attempts(ip: str) -> bool:
 class ActivateBody(BaseModel):
     key: str
     device_id: str
-    password: str | None = None   # optional: the student's own password for logging in later
 
 
 def _hash_password(password: str) -> str:
@@ -180,25 +179,43 @@ def activate(body: ActivateBody, request: Request):
             raise HTTPException(403, "This key has been revoked.")
         if key.expires_at <= utcnow():
             raise HTTPException(403, "This key has expired.")
-        if body.password:
-            if len(body.password) < 6 or len(body.password) > 64:
-                raise HTTPException(400, "Password must be 6 to 64 characters.")
-            key.password_hash = _hash_password(body.password)
-            db.commit()
         token = make_token(config.SECRET_KEY, key.key, device, config.TOKEN_DAYS)
-        return {"token": token, "expires_at": key.expires_at.isoformat() + "Z"}
+        return {"token": token, "expires_at": key.expires_at.isoformat() + "Z", "has_password": bool(key.password_hash)}
 
 
 class PasswordBody(BaseModel):
     current: str | None = None   # needed only when a password already exists
     new: str
+    phone: str | None = None
+    email: str | None = None
+
+
+def _clean_phone(v: str | None) -> str | None:
+    import re
+    d = re.sub(r"\D", "", v or "")
+    if not d:
+        return None
+    if not 10 <= len(d) <= 15:
+        raise HTTPException(400, "Enter a valid phone number.")
+    return d
+
+
+def _clean_email(v: str | None) -> str | None:
+    import re
+    e = (v or "").strip().lower()
+    if not e:
+        return None
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", e) or len(e) > 200:
+        raise HTTPException(400, "Enter a valid email address.")
+    return e
 
 
 @app.post("/password")
 def set_password(body: PasswordBody, authorization: str | None = Header(None)):
-    """Create the login password, or change it (the current one must match)."""
+    """Create the account (phone, email, password) or change it. Changing needs the current password."""
     if len(body.new) < 6 or len(body.new) > 64:
         raise HTTPException(400, "Password must be 6 to 64 characters.")
+    phone, email = _clean_phone(body.phone), _clean_email(body.email)
     with SessionLocal() as db:
         key = premium_key(db, authorization)
         if not key:
@@ -213,8 +230,101 @@ def set_password(body: PasswordBody, authorization: str | None = Header(None)):
                 fails.append(now)
                 raise HTTPException(403, "Your current password is wrong.")
         key.password_hash = _hash_password(body.new)
+        if phone:
+            key.phone = phone
+        if email:
+            key.email = email
         db.commit()
     return {"ok": True}
+
+
+# ---------- Forgot password: a code by email or WhatsApp ----------
+
+_otps: dict = {}                       # key text -> {"hash", "exp", "tries"}
+_otp_sends: dict = defaultdict(list)   # device -> send times
+
+
+def _mask(channel: str, value: str) -> str:
+    if channel == "email":
+        name, _, host = value.partition("@")
+        return name[:2] + "***@" + host
+    return "******" + value[-3:]
+
+
+class ForgotSend(BaseModel):
+    device_id: str
+    channel: str   # "email" or "whatsapp"
+
+
+@app.post("/forgot/send")
+def forgot_send(body: ForgotSend, request: Request):
+    import hashlib
+    import secrets
+    from . import notify
+    ip, device = _client_ip(request), norm(body.device_id)
+    if _too_many_attempts(ip):
+        raise HTTPException(429, "Too many attempts. Try again in a minute.")
+    if body.channel not in ("email", "whatsapp"):
+        raise HTTPException(400, "Choose email or WhatsApp.")
+    if body.channel == "email" and not notify.email_ready():
+        raise HTTPException(503, "Email codes are not available right now.")
+    if body.channel == "whatsapp" and not notify.whatsapp_ready():
+        raise HTTPException(503, "WhatsApp codes are not available right now.")
+    now = time.time()
+    _otp_sends[device] = [t for t in _otp_sends[device] if now - t < 3600]
+    if len(_otp_sends[device]) >= 4:
+        raise HTTPException(429, "Too many codes requested. Try again in an hour.")
+    with SessionLocal() as db:
+        key = db.scalars(select(Key).where(Key.device_id == device, Key.password_hash.is_not(None))).first()
+        if not key:
+            raise HTTPException(404, "No password account found on this device.")
+        target = key.email if body.channel == "email" else key.phone
+        if not target:
+            raise HTTPException(404, "No " + ("email" if body.channel == "email" else "phone number") + " is saved for this account.")
+        code = f"{secrets.randbelow(1_000_000):06d}"
+        try:
+            (notify.send_email if body.channel == "email" else notify.send_whatsapp)(target, code)
+        except Exception:
+            raise HTTPException(502, "Could not send the code. Try again in a moment.")
+        _otps[key.key] = {"hash": hashlib.sha256((code + config.SECRET_KEY).encode()).hexdigest(), "exp": now + 600, "tries": 0}
+        _otp_sends[device].append(now)
+        return {"sent_to": _mask(body.channel, target)}
+
+
+class ForgotReset(BaseModel):
+    device_id: str
+    code: str
+    new: str
+
+
+@app.post("/forgot/reset")
+def forgot_reset(body: ForgotReset, request: Request):
+    import hashlib
+    import hmac
+    ip, device = _client_ip(request), norm(body.device_id)
+    if _too_many_attempts(ip):
+        raise HTTPException(429, "Too many attempts. Try again in a minute.")
+    if len(body.new) < 6 or len(body.new) > 64:
+        raise HTTPException(400, "Password must be 6 to 64 characters.")
+    with SessionLocal() as db:
+        key = db.scalars(select(Key).where(Key.device_id == device, Key.password_hash.is_not(None))).first()
+        o = _otps.get(key.key) if key else None
+        if not key or not o or o["exp"] < time.time():
+            raise HTTPException(403, "The code has expired. Ask for a new one.")
+        o["tries"] += 1
+        if o["tries"] > 5:
+            _otps.pop(key.key, None)
+            raise HTTPException(403, "Too many wrong codes. Ask for a new one.")
+        calc = hashlib.sha256((body.code.strip() + config.SECRET_KEY).encode()).hexdigest()
+        if not hmac.compare_digest(calc, o["hash"]):
+            raise HTTPException(403, "Wrong code.")
+        _otps.pop(key.key, None)
+        if key.revoked or key.expires_at <= utcnow():
+            raise HTTPException(403, "This key is not valid any more.")
+        key.password_hash = _hash_password(body.new)
+        db.commit()
+        token = make_token(config.SECRET_KEY, key.key, device, config.TOKEN_DAYS)
+        return {"token": token, "expires_at": key.expires_at.isoformat() + "Z", "key": key.key}
 
 
 @app.get("/me")

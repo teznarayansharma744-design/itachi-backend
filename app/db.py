@@ -122,6 +122,9 @@ class Key(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     # The student's own password, stored only as a salted hash. Never sent to the app or shown in the admin panel.
     password_hash: Mapped[Optional[str]] = mapped_column(String(300), nullable=True)
+    # Where a password-reset code is sent. Kept private: never shown in the admin panel.
+    phone: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
+    email: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
 
 
 class Setting(Base):
@@ -181,6 +184,10 @@ def init_db() -> None:
     with engine.begin() as conn:
         if "password_hash" not in key_cols:
             conn.execute(text("ALTER TABLE keys ADD COLUMN password_hash VARCHAR(300)"))
+        if "phone" not in key_cols:
+            conn.execute(text("ALTER TABLE keys ADD COLUMN phone VARCHAR(20)"))
+        if "email" not in key_cols:
+            conn.execute(text("ALTER TABLE keys ADD COLUMN email VARCHAR(200)"))
     # create_all does not add columns to a table that already exists, so add them here.
     have = {c["name"] for c in inspect(engine).get_columns("lectures")}
     with engine.begin() as conn:
