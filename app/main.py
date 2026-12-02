@@ -97,6 +97,66 @@ def _too_many_attempts(ip: str) -> bool:
 class ActivateBody(BaseModel):
     key: str
     device_id: str
+    password: str | None = None   # optional: the student's own password for logging in later
+
+
+def _hash_password(password: str) -> str:
+    import base64
+    import hashlib
+    import os
+    salt = os.urandom(16)
+    h = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 200_000)
+    return "pbkdf2$200000$" + base64.b64encode(salt).decode() + "$" + base64.b64encode(h).decode()
+
+
+def _check_password(password: str, stored: str | None) -> bool:
+    import base64
+    import hashlib
+    import hmac
+    try:
+        _, iters, salt, h = (stored or "").split("$")
+        calc = hashlib.pbkdf2_hmac("sha256", password.encode(), base64.b64decode(salt), int(iters))
+        return hmac.compare_digest(calc, base64.b64decode(h))
+    except Exception:
+        return False
+
+
+_login_fails: dict = defaultdict(list)
+
+
+def _client_ip(request: Request) -> str:
+    return (request.headers.get("x-forwarded-for") or (request.client.host if request.client else "")).split(",")[0].strip()
+
+
+class LoginBody(BaseModel):
+    device_id: str
+    password: str
+
+
+@app.post("/login")
+def password_login(body: LoginBody, request: Request):
+    """Log in with the password the student set when activating. Works only on the device the key is bound to."""
+    ip, device = _client_ip(request), norm(body.device_id)
+    if _too_many_attempts(ip):
+        raise HTTPException(429, "Too many attempts. Try again in a minute.")
+    now = time.time()
+    _login_fails[device] = [t for t in _login_fails[device] if now - t < 900]
+    if len(_login_fails[device]) >= 6:
+        raise HTTPException(429, "Too many wrong passwords. Try again in 15 minutes.")
+    with SessionLocal() as db:
+        keys = db.scalars(select(Key).where(Key.device_id == device, Key.password_hash.is_not(None))).all()
+        if not keys:
+            raise HTTPException(404, "No password is set for this device. Use your premium key once and create a password.")
+        match = next((k for k in keys if _check_password(body.password, k.password_hash)), None)
+        if not match:
+            _login_fails[device].append(now)
+            raise HTTPException(403, "Wrong password.")
+        if match.revoked:
+            raise HTTPException(403, "This key has been revoked.")
+        if match.expires_at <= utcnow():
+            raise HTTPException(403, "This key has expired.")
+        token = make_token(config.SECRET_KEY, match.key, device, config.TOKEN_DAYS)
+        return {"token": token, "expires_at": match.expires_at.isoformat() + "Z", "key": match.key}
 
 
 @app.post("/activate")
@@ -120,6 +180,11 @@ def activate(body: ActivateBody, request: Request):
             raise HTTPException(403, "This key has been revoked.")
         if key.expires_at <= utcnow():
             raise HTTPException(403, "This key has expired.")
+        if body.password:
+            if len(body.password) < 6 or len(body.password) > 64:
+                raise HTTPException(400, "Password must be 6 to 64 characters.")
+            key.password_hash = _hash_password(body.password)
+            db.commit()
         token = make_token(config.SECRET_KEY, key.key, device, config.TOKEN_DAYS)
         return {"token": token, "expires_at": key.expires_at.isoformat() + "Z"}
 
