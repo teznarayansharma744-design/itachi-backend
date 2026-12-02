@@ -189,6 +189,34 @@ def activate(body: ActivateBody, request: Request):
         return {"token": token, "expires_at": key.expires_at.isoformat() + "Z"}
 
 
+class PasswordBody(BaseModel):
+    current: str | None = None   # needed only when a password already exists
+    new: str
+
+
+@app.post("/password")
+def set_password(body: PasswordBody, authorization: str | None = Header(None)):
+    """Create the login password, or change it (the current one must match)."""
+    if len(body.new) < 6 or len(body.new) > 64:
+        raise HTTPException(400, "Password must be 6 to 64 characters.")
+    with SessionLocal() as db:
+        key = premium_key(db, authorization)
+        if not key:
+            raise HTTPException(401, "Not premium.")
+        if key.password_hash:
+            now = time.time()
+            fails = [t for t in _login_fails["pw:" + key.key] if now - t < 900]
+            _login_fails["pw:" + key.key] = fails
+            if len(fails) >= 6:
+                raise HTTPException(429, "Too many wrong passwords. Try again in 15 minutes.")
+            if not _check_password(body.current or "", key.password_hash):
+                fails.append(now)
+                raise HTTPException(403, "Your current password is wrong.")
+        key.password_hash = _hash_password(body.new)
+        db.commit()
+    return {"ok": True}
+
+
 @app.get("/me")
 def me(authorization: str | None = Header(None)):
     with SessionLocal() as db:
