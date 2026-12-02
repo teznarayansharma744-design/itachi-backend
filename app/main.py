@@ -9,7 +9,7 @@ from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 
-from . import config, tg_client
+from . import config, reset_bot, tg_client
 from .admin import router as admin_router
 from .shop import router as shop_router, set_telegram_webhook
 from .db import Batch, Key, Lecture, LectureView, SessionLocal, Setting, Subject, Unit, init_db, utcnow
@@ -22,6 +22,7 @@ async def lifespan(app: FastAPI):
         raise RuntimeError("Set SECRET_KEY in the environment.")
     init_db()
     set_telegram_webhook()  # best effort, only if the shop bot is configured
+    reset_bot.set_webhook()  # same for the password-reset bot
     if config.SESSION_STRING:  # Telegram storage is optional now (links need no Telegram)
         await tg_client.start()
     yield
@@ -31,6 +32,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="Itachi Universe API", lifespan=lifespan)
 app.include_router(admin_router)
 app.include_router(shop_router)
+app.include_router(reset_bot.router)
 
 
 @app.get("/health")
@@ -240,7 +242,7 @@ def set_password(body: PasswordBody, authorization: str | None = Header(None)):
 
 # ---------- Forgot password: a code by email or WhatsApp ----------
 
-_otps: dict = {}                       # key text -> {"hash", "exp", "tries"}
+_otps = reset_bot.otps                 # key text -> {"hash", "exp", "tries"}
 _otp_sends: dict = defaultdict(list)   # device -> send times
 
 
@@ -264,8 +266,10 @@ def forgot_send(body: ForgotSend, request: Request):
     ip, device = _client_ip(request), norm(body.device_id)
     if _too_many_attempts(ip):
         raise HTTPException(429, "Too many attempts. Try again in a minute.")
-    if body.channel not in ("email", "whatsapp"):
-        raise HTTPException(400, "Choose email or WhatsApp.")
+    if body.channel not in ("email", "whatsapp", "telegram"):
+        raise HTTPException(400, "Choose email, WhatsApp or Telegram.")
+    if body.channel == "telegram" and not reset_bot.ready():
+        raise HTTPException(503, "Telegram codes are not available right now.")
     if body.channel == "email" and not notify.email_ready():
         raise HTTPException(503, "Email codes are not available right now.")
     if body.channel == "whatsapp" and not notify.whatsapp_ready():
@@ -278,6 +282,15 @@ def forgot_send(body: ForgotSend, request: Request):
         key = db.scalars(select(Key).where(Key.device_id == device, Key.password_hash.is_not(None))).first()
         if not key:
             raise HTTPException(404, "No password account found on this device.")
+        if body.channel == "telegram":
+            if not key.phone:
+                raise HTTPException(404, "No phone number is saved for this account.")
+            try:
+                link = reset_bot.start_link(key.key)
+            except Exception:
+                raise HTTPException(502, "Could not reach Telegram. Try again in a moment.")
+            _otp_sends[device].append(now)
+            return {"sent_to": "Telegram", "link": link}
         target = key.email if body.channel == "email" else key.phone
         if not target:
             raise HTTPException(404, "No " + ("email" if body.channel == "email" else "phone number") + " is saved for this account.")
