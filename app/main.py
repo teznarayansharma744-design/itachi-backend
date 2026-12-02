@@ -135,6 +135,13 @@ def me(authorization: str | None = Header(None)):
 
 # ---------- Catalog ----------
 
+def _thumb_v(row) -> str:
+    """Changes whenever the custom thumbnail link changes, so phones refresh their saved copy. Empty = no custom thumbnail."""
+    import hashlib
+    u = getattr(row, "thumb_url", None)
+    return hashlib.md5(u.encode()).hexdigest()[:8] if u else ""
+
+
 def _pub_lecture(l) -> dict:
     return {
         "id": l.id,
@@ -143,6 +150,7 @@ def _pub_lecture(l) -> dict:
         "has_pdf": bool(l.pdf_url or l.pdf_msg_id),
         "free": l.free,
         "duration": l.duration or 0,
+        "thumb_v": _thumb_v(l),
     }
 
 
@@ -176,16 +184,19 @@ def catalog(authorization: str | None = Header(None)):
                 {
                     "id": b.id,
                     "name": b.name,
+                    "thumb_v": _thumb_v(b),
                     "lectures": [_pub_lecture(l) for l in b.lectures],
                     "subjects": [
                         {
                             "id": s.id,
                             "name": s.name,
+                            "thumb_v": _thumb_v(s),
                             "lectures": [_pub_lecture(l) for l in s.lectures],
                             "units": [
                                 {
                                     "id": u.id,
                                     "name": u.name,
+                                    "thumb_v": _thumb_v(u),
                                     "lectures": [_pub_lecture(l) for l in u.lectures],
                                 }
                                 for u in s.units
@@ -330,6 +341,90 @@ def _youtube_thumb(url: str) -> bytes | None:
     return None
 
 
+# ---------- Custom thumbnails (admin pastes a link) ----------
+
+_thumb_cache: dict = {}
+_MAGIC = (b"\xff\xd8", b"\x89PNG", b"GIF8", b"RIFF")
+
+
+def _drive_id(url: str) -> str | None:
+    import re
+    if "drive.google.com" not in url and "docs.google.com" not in url:
+        return None
+    m = re.search(r"/d/([A-Za-z0-9_-]{10,})", url) or re.search(r"[?&]id=([A-Za-z0-9_-]{10,})", url)
+    return m.group(1) if m else None
+
+
+def _grab(url: str) -> tuple[bytes, str]:
+    import urllib.request
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        return r.read(6_000_000), r.headers.get("Content-Type", "")
+
+
+def _is_image(data: bytes) -> bool:
+    return data[:4].startswith(_MAGIC) or data[:2] == b"\xff\xd8"
+
+
+def _custom_thumb(url: str) -> bytes | None:
+    """Direct image links, Google Drive share links (file must be 'anyone with the link'),
+    and public Telegram post links (t.me/channel/123) all work."""
+    import html
+    import re
+    if url in _thumb_cache:
+        return _thumb_cache[url]
+    tries = []
+    did = _drive_id(url)
+    if did:
+        tries += [f"https://drive.google.com/thumbnail?id={did}&sz=w800", f"https://drive.google.com/uc?export=view&id={did}"]
+    else:
+        tries.append(url)
+    data = None
+    for u in tries:
+        try:
+            body, ctype = _grab(u)
+        except Exception:
+            continue
+        if _is_image(body):
+            data = body
+            break
+        if "html" in ctype.lower() or body[:1] == b"<":   # a web page (e.g. a Telegram post): use its preview image
+            text = body.decode("utf-8", "ignore")
+            m = (re.search(r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)', text)
+                 or re.search(r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:image', text))
+            if m and m.group(1).startswith("https://"):
+                try:
+                    body2, _ = _grab(html.unescape(m.group(1)))
+                    if _is_image(body2):
+                        data = body2
+                        break
+                except Exception:
+                    pass
+    if data:
+        if len(_thumb_cache) > 300:
+            _thumb_cache.pop(next(iter(_thumb_cache)))
+        _thumb_cache[url] = data
+    return data
+
+
+@app.get("/thumb/{kind}/{item_id}")
+async def custom_thumb(kind: str, item_id: int):
+    """The custom thumbnail of a batch / subject / unit / lecture, fetched here so the app never sees the link."""
+    from starlette.concurrency import run_in_threadpool
+    model = {"batch": Batch, "subject": Subject, "unit": Unit, "lecture": Lecture}.get(kind)
+    if not model:
+        raise HTTPException(404)
+    with SessionLocal() as db:
+        row = db.get(model, item_id)
+        url = row.thumb_url if row else None
+    if not url:
+        raise HTTPException(404, "No thumbnail.")
+    data = await run_in_threadpool(_custom_thumb, url)
+    if not data:
+        raise HTTPException(404, "Could not read the thumbnail link.")
+    return Response(data, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=86400"})
+
+
 # ---------- Media streaming (files stored in the Telegram channel) ----------
 
 @app.get("/media/{lecture_id}/{kind}")
@@ -347,6 +442,11 @@ async def media(
         if not lec:
             raise HTTPException(404, "Lecture not found.")
         msg_id = {"video": lec.video_msg_id, "pdf": lec.pdf_msg_id}.get(kind)
+        if kind == "thumb" and lec.thumb_url:
+            from starlette.concurrency import run_in_threadpool
+            custom = await run_in_threadpool(_custom_thumb, lec.thumb_url)
+            if custom:
+                return Response(custom, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=86400"})
         if kind == "thumb" and lec.video_url and not lec.thumb_msg_id:
             from starlette.concurrency import run_in_threadpool
             yt = await run_in_threadpool(_youtube_thumb, lec.video_url)

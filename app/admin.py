@@ -257,6 +257,7 @@ def _lecture_dict(l: Lecture) -> dict:
         "has_pdf": bool(l.pdf_url or l.pdf_msg_id),
         "free": bool(l.free),
         "duration": l.duration or 0,
+        "thumb_url": l.thumb_url or "",
     }
 
 
@@ -269,16 +270,19 @@ def content(authorization: str | None = Header(None)):
             {
                 "id": b.id,
                 "name": b.name,
+                "thumb_url": b.thumb_url or "",
                 "lectures": [_lecture_dict(l) for l in b.lectures],
                 "subjects": [
                     {
                         "id": s.id,
                         "name": s.name,
+                        "thumb_url": s.thumb_url or "",
                         "lectures": [_lecture_dict(l) for l in s.lectures],
                         "units": [
                             {
                                 "id": u.id,
                                 "name": u.name,
+                                "thumb_url": u.thumb_url or "",
                                 "lectures": [_lecture_dict(l) for l in u.lectures],
                             }
                             for u in s.units
@@ -296,6 +300,7 @@ class LectureBody(BaseModel):
     video_url: str = ""
     pdf_url: str = ""
     free: bool = False
+    thumb_url: str = ""   # custom thumbnail link, empty = none
     # when creating, give exactly one folder: a unit, a subject, or a batch
     unit_id: int | None = None
     subject_id: int | None = None
@@ -321,6 +326,7 @@ def add_lecture(body: LectureBody, authorization: str | None = Header(None)):
         lec = Lecture(
             unit_id=body.unit_id, subject_id=body.subject_id, batch_id=body.batch_id,
             title=body.title.strip(), video_url=video, pdf_url=pdf, free=body.free,
+            thumb_url=_clean_link(body.thumb_url),
         )
         db.add(lec)
         db.commit()
@@ -341,6 +347,7 @@ def edit_lecture(lecture_id: int, body: LectureBody, authorization: str | None =
         lec.video_url = video
         lec.pdf_url = pdf
         lec.free = body.free
+        lec.thumb_url = _clean_link(body.thumb_url)
         db.commit()
         return _lecture_dict(lec)
 
@@ -348,6 +355,7 @@ def edit_lecture(lecture_id: int, body: LectureBody, authorization: str | None =
 class NameBody(BaseModel):
     name: str = Field(min_length=1, max_length=200)
     parent_id: int | None = None  # batch id for a subject, subject id for a unit
+    thumb_url: str | None = None  # custom thumbnail link; "" clears it, missing leaves it as it is
 
 
 # kind -> (model, parent model, parent column name)
@@ -404,7 +412,7 @@ def add_item(kind: str, body: NameBody, authorization: str | None = Header(None)
         raise HTTPException(404, "Not found.")
     model, parent_model, column = _TREE[kind]
     with SessionLocal() as db:
-        fields = {"name": body.name.strip()}
+        fields = {"name": body.name.strip(), "thumb_url": _clean_link(body.thumb_url)}
         if parent_model:
             if body.parent_id is None or not db.get(parent_model, body.parent_id):
                 raise HTTPException(400, "Parent not found.")
@@ -425,6 +433,8 @@ def rename_item(kind: str, item_id: int, body: NameBody, authorization: str | No
         if not row:
             raise HTTPException(404, "Not found.")
         row.name = body.name.strip()
+        if body.thumb_url is not None:
+            row.thumb_url = _clean_link(body.thumb_url)
         db.commit()
     return {"ok": True}
 

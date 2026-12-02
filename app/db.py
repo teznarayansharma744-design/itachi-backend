@@ -52,6 +52,7 @@ class Batch(Base):
     __tablename__ = "batches"
     id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str] = mapped_column(String(200))
+    thumb_url: Mapped[Optional[str]] = mapped_column(String(2000), nullable=True)
     subjects: Mapped[List["Subject"]] = relationship(
         cascade="all, delete-orphan", order_by="Subject.id"
     )
@@ -66,6 +67,7 @@ class Subject(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     batch_id: Mapped[int] = mapped_column(ForeignKey("batches.id"))
     name: Mapped[str] = mapped_column(String(200))
+    thumb_url: Mapped[Optional[str]] = mapped_column(String(2000), nullable=True)
     units: Mapped[List["Unit"]] = relationship(
         cascade="all, delete-orphan", order_by="Unit.id"
     )
@@ -80,6 +82,7 @@ class Unit(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     subject_id: Mapped[int] = mapped_column(ForeignKey("subjects.id"))
     name: Mapped[str] = mapped_column(String(200))
+    thumb_url: Mapped[Optional[str]] = mapped_column(String(2000), nullable=True)
     lectures: Mapped[List["Lecture"]] = relationship(
         cascade="all, delete-orphan", order_by="Lecture.id", foreign_keys="Lecture.unit_id"
     )
@@ -105,6 +108,8 @@ class Lecture(Base):
     free: Mapped[bool] = mapped_column(Boolean, default=False)
     # Length of the video in seconds (filled in by the first premium student who plays it).
     duration: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    # Custom thumbnail: a direct image link, a Google Drive share link, or a public Telegram post link.
+    thumb_url: Mapped[Optional[str]] = mapped_column(String(2000), nullable=True)
 
 
 class Key(Base):
@@ -176,6 +181,10 @@ def init_db() -> None:
         for col in ("video_url", "pdf_url"):
             if col not in have:
                 conn.execute(text(f"ALTER TABLE lectures ADD COLUMN {col} VARCHAR(2000)"))
+        for tbl in ("batches", "subjects", "units", "lectures"):
+            cols = {c["name"] for c in inspect(engine).get_columns(tbl)}
+            if "thumb_url" not in cols:
+                conn.execute(text(f"ALTER TABLE {tbl} ADD COLUMN thumb_url VARCHAR(2000)"))
         if "duration" not in have:
             conn.execute(text("ALTER TABLE lectures ADD COLUMN duration INTEGER"))
         if "subject_id" not in have:
