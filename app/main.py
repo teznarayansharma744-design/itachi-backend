@@ -304,6 +304,101 @@ def forgot_send(body: ForgotSend, request: Request):
         return {"sent_to": _mask(body.channel, target)}
 
 
+# ---------- Log in with a code: email or phone, then OTP on Telegram / email ----------
+
+def _find_account(db, identifier: str, device: str):
+    """The key whose saved email or phone matches [identifier]. It must belong to this device."""
+    import re
+    ident = (identifier or "").strip().lower()
+    if "@" in ident:
+        keys = db.scalars(select(Key).where(Key.email == ident)).all()
+    else:
+        d = re.sub(r"\D", "", ident)[-10:]
+        if len(d) < 10:
+            raise HTTPException(400, "Enter a valid email or 10 digit phone number.")
+        keys = [k for k in db.scalars(select(Key).where(Key.phone.is_not(None))).all() if (k.phone or "")[-10:] == d]
+    if not keys:
+        raise HTTPException(404, "No account found with this email or phone number.")
+    for k in keys:
+        if k.device_id == device and not k.revoked and k.expires_at > utcnow():
+            return k
+    raise HTTPException(403, "This account is linked to another device. Ask the admin to move it to this phone.")
+
+
+class OtpSend(BaseModel):
+    device_id: str
+    identifier: str
+    channel: str   # "email" or "telegram"
+
+
+@app.post("/otp/send")
+def otp_send(body: OtpSend, request: Request):
+    from . import notify
+    ip, device = _client_ip(request), norm(body.device_id)
+    if _too_many_attempts(ip):
+        raise HTTPException(429, "Too many attempts. Try again in a minute.")
+    if body.channel not in ("email", "telegram"):
+        raise HTTPException(400, "Choose email or Telegram.")
+    if body.channel == "email" and not notify.email_ready():
+        raise HTTPException(503, "Email codes are not available right now.")
+    if body.channel == "telegram" and not reset_bot.ready():
+        raise HTTPException(503, "Telegram codes are not available right now.")
+    now = time.time()
+    _otp_sends[device] = [t for t in _otp_sends[device] if now - t < 3600]
+    if len(_otp_sends[device]) >= 6:
+        raise HTTPException(429, "Too many codes requested. Try again in an hour.")
+    with SessionLocal() as db:
+        key = _find_account(db, body.identifier, device)
+        if body.channel == "telegram":
+            if not key.phone:
+                raise HTTPException(404, "No phone number is saved for this account.")
+            try:
+                link = reset_bot.start_link(key.key)
+            except Exception:
+                raise HTTPException(502, "Could not reach Telegram. Try again in a moment.")
+            _otp_sends[device].append(now)
+            return {"sent_to": "Telegram", "link": link}
+        if not key.email:
+            raise HTTPException(404, "No email is saved for this account.")
+        code = reset_bot.issue_code(key.key)
+        try:
+            notify.send_email(key.email, code)
+        except Exception:
+            raise HTTPException(502, "Could not send the code. Try again in a moment.")
+        _otp_sends[device].append(now)
+        return {"sent_to": _mask("email", key.email)}
+
+
+class OtpVerify(BaseModel):
+    device_id: str
+    identifier: str
+    code: str
+
+
+@app.post("/otp/verify")
+def otp_verify(body: OtpVerify, request: Request):
+    import hashlib
+    import hmac
+    ip, device = _client_ip(request), norm(body.device_id)
+    if _too_many_attempts(ip):
+        raise HTTPException(429, "Too many attempts. Try again in a minute.")
+    with SessionLocal() as db:
+        key = _find_account(db, body.identifier, device)
+        o = _otps.get(key.key)
+        if not o or o["exp"] < time.time():
+            raise HTTPException(403, "The code has expired. Ask for a new one.")
+        o["tries"] += 1
+        if o["tries"] > 5:
+            _otps.pop(key.key, None)
+            raise HTTPException(403, "Too many wrong codes. Ask for a new one.")
+        calc = hashlib.sha256((body.code.strip() + config.SECRET_KEY).encode()).hexdigest()
+        if not hmac.compare_digest(calc, o["hash"]):
+            raise HTTPException(403, "Wrong code.")
+        _otps.pop(key.key, None)
+        token = make_token(config.SECRET_KEY, key.key, device, config.TOKEN_DAYS)
+        return {"token": token, "expires_at": key.expires_at.isoformat() + "Z", "key": key.key}
+
+
 class ForgotReset(BaseModel):
     device_id: str
     code: str
