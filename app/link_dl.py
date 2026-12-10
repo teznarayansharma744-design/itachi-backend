@@ -442,6 +442,35 @@ def _http_get_text(url: str, headers: dict[str, str], timeout: int = 22) -> str:
             return r.read().decode("utf-8", errors="ignore")
 
 
+def _http_get_text_with_url(url: str, headers: dict[str, str], timeout: int = 22) -> tuple[str, str]:
+    """Fetch text and return (body, final_url) using curl_cffi Chrome impersonation + optional DL_PROXY."""
+    proxy = _proxy_url()
+    try:
+        from curl_cffi import requests as cffi_req
+        proxies = {"http": proxy, "https": proxy} if proxy else None
+        resp = cffi_req.get(
+            url,
+            headers=headers,
+            proxies=proxies,
+            impersonate="chrome",
+            timeout=timeout,
+            allow_redirects=True,
+        )
+        if resp.status_code >= 400:
+            raise RuntimeError(f"HTTP {resp.status_code}")
+        return resp.text, str(resp.url or url)
+    except ImportError:
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        if proxy:
+            opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler({"http": proxy, "https": proxy})
+            )
+            with opener.open(req, timeout=timeout) as r:
+                return r.read().decode("utf-8", errors="ignore"), str(r.geturl() or url)
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.read().decode("utf-8", errors="ignore"), str(r.geturl() or url)
+
+
 def _extract_xhamster_fallback(url: str, base_url: str) -> dict[str, Any]:
     """
     Zero-storage xHamster extractor modeled on EchterAlsFake/unofficial-api-for-xhamster.
@@ -697,58 +726,185 @@ def _extract_telegram_embed(url: str, base_url: str) -> dict[str, Any]:
 
 def _extract_terabox(url: str, base_url: str) -> dict[str, Any]:
     """
-    Zero-storage TeraBox public share link extractor.
-    Supports terabox.com, 1024terabox.com, teraboxapp.com, teraboxlink.com, etc.
-    Optional Render env var TERABOX_COOKIE (e.g. 'ndus=...') enables direct dlink on restricted shares.
+    Zero-storage TeraBox share link extractor.
+    Uses encrypted TeraBox cookies from Admin Cookies Vault (or TERABOX_COOKIE env var),
+    fetches live jsToken from the share/main page, expands folders recursively, and resolves
+    direct dlink (via /share/list, /api/shorturlinfo, /share/download) with HLS fallback.
     """
     parsed = urlsplit(url)
     qs = parse_qs(parsed.query)
-    surl = (qs.get("surl") or [""])[0].strip()
-    if not surl:
-        m = re.search(r"/s/1?([A-Za-z0-9_-]+)", parsed.path)
+    raw_surl = (qs.get("surl") or [""])[0].strip()
+    if not raw_surl:
+        m = re.search(r"/s/([A-Za-z0-9_-]+)", parsed.path)
         if m:
-            surl = m.group(1)
-    if not surl:
+            raw_surl = m.group(1)
+    if not raw_surl:
         raise HTTPException(422, "Invalid TeraBox share link (missing /s/... code).")
-    short_key = surl[1:] if surl.startswith("1") and len(surl) > 15 else surl
 
-    tb_cookie = cookies_vault.get_cookie_header("terabox") or (os.environ.get("TERABOX_COOKIE") or "").strip()
-    hdrs = {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-            "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-        ),
+    short_key = raw_surl[1:] if raw_surl.startswith("1") and len(raw_surl) > 12 else raw_surl
+    full_surl = raw_surl if raw_surl.startswith("1") else f"1{short_key}"
+
+    tb_cookie = (
+        cookies_vault.get_cookie_header("terabox")
+        or cookies_vault.get_cookie_header("1024terabox")
+        or (os.environ.get("TERABOX_COOKIE") or "").strip()
+    )
+    ua = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    )
+    page_hdrs = {
+        "User-Agent": ua,
         "Referer": "https://www.1024terabox.com/",
-        "Accept": "application/json, text/plain, */*",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
     }
     if tb_cookie:
-        hdrs["Cookie"] = tb_cookie if "=" in tb_cookie else f"ndus={tb_cookie}"
+        page_hdrs["Cookie"] = tb_cookie if "=" in tb_cookie else f"ndus={tb_cookie}"
+
+    def _find_js_token(html_text: str) -> str:
+        for pat in (
+            r"fn%28%22([A-Fa-f0-9]{16,})%22%29",
+            r'jsToken["']?\s*[:=]\s*["']([A-Fa-f0-9]{16,})',
+            r"jsToken=([A-Fa-f0-9]{16,})",
+        ):
+            mm = re.search(pat, html_text)
+            if mm:
+                return mm.group(1)
+        return ""
+
+    js_token = ""
+    active_host = ""
+    for page_url in (
+        url,
+        f"https://www.1024terabox.com/sharing/link?surl={quote(short_key)}",
+        "https://www.1024terabox.com/main",
+    ):
+        try:
+            html_body, final_u = _http_get_text_with_url(page_url, page_hdrs, timeout=18)
+            f_parsed = urlsplit(final_u)
+            if f_parsed.netloc and "terabox" in f_parsed.netloc.lower() and not active_host:
+                active_host = f_parsed.netloc
+            f_surl = (parse_qs(f_parsed.query).get("surl") or [""])[0].strip()
+            if f_surl and len(f_surl) >= 6:
+                short_key = f_surl[1:] if f_surl.startswith("1") and len(f_surl) > 12 else f_surl
+                full_surl = f"1{short_key}"
+            tok = _find_js_token(html_body)
+            if tok:
+                js_token = tok
+                if f_parsed.netloc and "terabox" in f_parsed.netloc.lower():
+                    active_host = f_parsed.netloc
+                break
+        except Exception:
+            continue
+
+    hosts: list[str] = []
+    for h in (active_host, "dm.1024terabox.com", "www.1024terabox.com", "www.terabox.com", "www.teraboxapp.com"):
+        if h and h not in hosts:
+            hosts.append(h)
+
+    api_hdrs = {
+        "User-Agent": ua,
+        "Referer": f"https://{hosts[0]}/sharing/link?surl={quote(short_key)}",
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "en-US,en;q=0.9",
+        "X-Requested-With": "XMLHttpRequest",
+    }
+    if tb_cookie:
+        api_hdrs["Cookie"] = tb_cookie if "=" in tb_cookie else f"ndus={tb_cookie}"
+
+    common_q = "app_id=250528&web=1&channel=dubox&clienttype=0"
+    if js_token:
+        common_q += f"&jsToken={quote(js_token)}"
 
     info_data: dict[str, Any] = {}
-    for host in ("www.1024terabox.com", "www.terabox.com", "www.teraboxapp.com"):
+    used_host = hosts[0]
+    last_errno: Any = None
+    last_msg = ""
+
+    for host in hosts:
+        h_hdrs = {**api_hdrs, "Referer": f"https://{host}/sharing/link?surl={quote(short_key)}"}
         for api_path in (
-            f"https://{host}/api/shorturlinfo?shorturl={quote(surl)}&root=1",
-            f"https://{host}/api/shorturlinfo?shorturl=1{quote(short_key)}&root=1",
-            f"https://{host}/share/list?shorturl={quote(short_key)}&root=1&page=1&num=20",
+            f"https://{host}/share/list?{common_q}&page=1&num=20&by=name&order=asc&site_referer=&shorturl={quote(short_key)}&root=1",
+            f"https://{host}/api/shorturlinfo?{common_q}&shorturl={quote(full_surl)}&root=1",
+            f"https://{host}/api/shorturlinfo?{common_q}&shorturl={quote(short_key)}&root=1",
         ):
             try:
-                txt = _http_get_text(api_path, hdrs, timeout=18)
+                txt = _http_get_text(api_path, h_hdrs, timeout=18)
                 j = json.loads(txt)
-                if isinstance(j, dict) and isinstance(j.get("list"), list) and j["list"]:
-                    info_data = j
-                    break
+                if isinstance(j, dict):
+                    if j.get("errno") not in (None, 0):
+                        last_errno = j.get("errno")
+                        last_msg = str(j.get("show_msg") or j.get("errmsg") or "")
+                    if isinstance(j.get("list"), list) and j["list"]:
+                        info_data = j
+                        used_host = host
+                        break
             except Exception:
                 continue
         if info_data:
             break
 
-    items = info_data.get("list") or []
+    share_id = str(info_data.get("share_id") or info_data.get("shareid") or "")
+    uk = str(info_data.get("uk") or "")
+    sign = str(info_data.get("sign") or "")
+    timestamp = str(info_data.get("timestamp") or "")
+
+    # If share_id/sign/timestamp missing, try shorturlinfo on used_host to enrich download metadata
+    if info_data and (not share_id or not sign or not uk):
+        try:
+            su_url = f"https://{used_host}/api/shorturlinfo?{common_q}&shorturl={quote(full_surl)}&root=1"
+            su_j = json.loads(_http_get_text(su_url, {**api_hdrs, "Referer": f"https://{used_host}/"}, timeout=15))
+            if isinstance(su_j, dict):
+                share_id = share_id or str(su_j.get("shareid") or su_j.get("share_id") or "")
+                uk = uk or str(su_j.get("uk") or "")
+                sign = sign or str(su_j.get("sign") or "")
+                timestamp = timestamp or str(su_j.get("timestamp") or "")
+        except Exception:
+            pass
+
+    # Flatten folders up to 2 levels deep so folder share links also yield playable/downloadable files
+    raw_items = list(info_data.get("list") or [])
+    file_items: list[dict[str, Any]] = []
+    dir_queue: list[tuple[str, int]] = []
+    for it in raw_items:
+        if not isinstance(it, dict):
+            continue
+        if str(it.get("isdir") or "0") == "1" and it.get("path"):
+            dir_queue.append((str(it["path"]), 1))
+        else:
+            file_items.append(it)
+
+    while dir_queue and len(file_items) < 8:
+        dpath, depth = dir_queue.pop(0)
+        try:
+            sub_url = (
+                f"https://{used_host}/share/list?{common_q}&page=1&num=20&by=name&order=asc"
+                f"&shorturl={quote(short_key)}&root=0&dir={quote(dpath)}"
+            )
+            sub_j = json.loads(_http_get_text(sub_url, {**api_hdrs, "Referer": f"https://{used_host}/"}, timeout=15))
+            for sub_it in (sub_j.get("list") or []):
+                if not isinstance(sub_it, dict):
+                    continue
+                if str(sub_it.get("isdir") or "0") == "1" and sub_it.get("path") and depth < 2:
+                    dir_queue.append((str(sub_it["path"]), depth + 1))
+                elif str(sub_it.get("isdir") or "0") != "1":
+                    file_items.append(sub_it)
+        except Exception:
+            continue
+
+    stream_hdrs = {
+        "User-Agent": ua,
+        "Referer": f"https://{used_host}/",
+    }
+    if tb_cookie:
+        stream_hdrs["Cookie"] = tb_cookie if "=" in tb_cookie else f"ndus={tb_cookie}"
+
     qualities: list[dict[str, Any]] = []
     title = "TeraBox Video"
     thumb = ""
-    for idx, fobj in enumerate(items[:6]):
-        if not isinstance(fobj, dict):
-            continue
+
+    for idx, fobj in enumerate(file_items[:6]):
         fname = str(fobj.get("server_filename") or f"TeraBox File {idx + 1}")
         if idx == 0:
             title = fname
@@ -756,28 +912,66 @@ def _extract_terabox(url: str, base_url: str) -> dict[str, Any]:
             if isinstance(thumbs, dict):
                 thumb = str(thumbs.get("url3") or thumbs.get("url2") or thumbs.get("url1") or "")
         dlink = str(fobj.get("dlink") or "").strip()
-        if not dlink.startswith("http"):
-            continue
+        fs_id = str(fobj.get("fs_id") or "").strip()
+
+        # Fallback: request dlink via /share/download when /share/list omitted dlink
+        if not dlink.startswith("http") and fs_id and share_id and uk and sign and timestamp:
+            try:
+                dl_api = (
+                    f"https://{used_host}/share/download?{common_q}"
+                    f"&shareid={quote(share_id)}&uk={quote(uk)}&sign={quote(sign)}"
+                    f"&timestamp={quote(timestamp)}&fid_list=%5B{quote(fs_id)}%5D"
+                )
+                dl_j = json.loads(_http_get_text(dl_api, {**api_hdrs, "Referer": f"https://{used_host}/"}, timeout=15))
+                dl_list = dl_j.get("list") if isinstance(dl_j, dict) else None
+                if isinstance(dl_list, list) and dl_list and isinstance(dl_list[0], dict):
+                    dlink = str(dl_list[0].get("dlink") or "").strip()
+            except Exception:
+                pass
+
         ext = Path(fname).suffix.lstrip(".").lower() or "mp4"
-        s_url, dl_url, exp = _register_token(base_url, dlink, hdrs, Path(fname).stem or title, ext)
-        qualities.append({
-            "format_id": f"tb_{idx}",
-            "label": f"{Path(fname).stem[:24]} ({ext.upper()})" if len(items) > 1 else f"Original ({ext.upper()})",
-            "ext": ext,
-            "size": _fmt_size(fobj.get("size")),
-            "kind": "combined",
-            "direct_url": dlink,
-            "stream_url": s_url,
-            "download_url": dl_url,
-            "expires_at": exp,
-            "expires_in": DL_EXPIRE_SECONDS,
-        })
+        if dlink.startswith("http"):
+            s_url, dl_url, exp = _register_token(base_url, dlink, stream_hdrs, Path(fname).stem or title, ext)
+            qualities.append({
+                "format_id": f"tb_{idx}",
+                "label": f"{Path(fname).stem[:24]} ({ext.upper()})" if len(file_items) > 1 else f"Original ({ext.upper()})",
+                "ext": ext,
+                "size": _fmt_size(fobj.get("size")),
+                "kind": "combined",
+                "direct_url": dlink,
+                "stream_url": s_url,
+                "download_url": dl_url,
+                "expires_at": exp,
+                "expires_in": DL_EXPIRE_SECONDS,
+            })
+        elif fs_id and share_id and uk and sign and timestamp and ext in ("mp4", "mkv", "mov", "webm", "avi", "m4v", "ts"):
+            hls_url = (
+                f"https://{used_host}/share/streaming?uk={quote(uk)}&shareid={quote(share_id)}"
+                f"&type=M3U8_AUTO_720&fid={quote(fs_id)}&sign={quote(sign)}&timestamp={quote(timestamp)}"
+                f"&esl=1&isplayer=1&ehps=1&{common_q}"
+            )
+            s_url, dl_url, exp = _register_token(base_url, hls_url, stream_hdrs, Path(fname).stem or title, "mp4", is_hls=True)
+            qualities.append({
+                "format_id": f"tb_hls_{idx}",
+                "label": f"{Path(fname).stem[:24]} (720p HLS)" if len(file_items) > 1 else "720p (HLS)",
+                "ext": "mp4",
+                "size": _fmt_size(fobj.get("size")),
+                "kind": "hls",
+                "direct_url": hls_url,
+                "stream_url": s_url,
+                "download_url": dl_url,
+                "expires_at": exp,
+                "expires_in": DL_EXPIRE_SECONDS,
+            })
 
     if not qualities:
-        raise HTTPException(
-            422,
-            "TeraBox requires a free 'TERABOX_COOKIE' (ndus=...) in Render Environment Variables to unlock direct download links.",
-        )
+        if not tb_cookie:
+            raise HTTPException(
+                422,
+                "TeraBox cookies not configured. Upload encrypted terabox.enc in Admin Panel -> Cookies.",
+            )
+        detail = f"TeraBox did not return downloadable links (errno={last_errno}" + (f": {last_msg}" if last_msg else "") + "). Check if the share link is valid or refresh TeraBox cookies."
+        raise HTTPException(422, detail)
 
     return {
         "title": title,
@@ -788,7 +982,6 @@ def _extract_terabox(url: str, base_url: str) -> dict[str, Any]:
         "expires_in": DL_EXPIRE_SECONDS,
         "qualities": qualities,
     }
-
 
 class UrlRequest(BaseModel):
     url: str = Field(..., min_length=4, max_length=2000)
