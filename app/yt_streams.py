@@ -218,13 +218,13 @@ def _run_yt_dlp(youtube_url: str) -> dict[str, Any]:
             return it_info
 
     import yt_dlp
+
     js_runtimes = _resolve_js_runtimes()
 
     def _build_opts(
         clients: list[str] | None = None,
         use_cookies: bool = False,
         with_js: bool = True,
-        skip_webpage: bool = False,
     ) -> dict[str, Any]:
         opts: dict[str, Any] = {
             "quiet": True,
@@ -232,21 +232,15 @@ def _run_yt_dlp(youtube_url: str) -> dict[str, Any]:
             "skip_download": True,
             "noplaylist": True,
             "extract_flat": False,
-            "ignore_no_formats_error": True,
-            "check_formats": False,
-            "socket_timeout": 20,
+            "format": "b/bv*+ba/bv*/ba",
+            "socket_timeout": 25,
             "retries": 2,
         }
         if with_js:
             opts["js_runtimes"] = js_runtimes
             opts["remote_components"] = ["ejs:github"]
-        yt_args: dict[str, Any] = {}
         if clients:
-            yt_args["player_client"] = clients
-        if skip_webpage:
-            yt_args["player_skip"] = ["webpage", "configs"]
-        if yt_args:
-            opts["extractor_args"] = {"youtube": yt_args}
+            opts["extractor_args"] = {"youtube": {"player_client": clients}}
         if use_cookies and cookie_path:
             opts["cookiefile"] = cookie_path
         proxy = os.environ.get("YT_PROXY", "").strip()
@@ -254,23 +248,25 @@ def _run_yt_dlp(youtube_url: str) -> dict[str, Any]:
             opts["proxy"] = proxy
         return opts
 
-    attempts: list[tuple[str, list[str] | None, bool, bool, bool]] = []
+    attempts: list[tuple[str, list[str] | None, bool, bool]] = []
     if cookie_path:
+        # Exact working config from youtube_stream_telegram_bot first: default client + cookies + deno/node + ejs:github
         attempts.extend([
-            ("tv+web (cookies+deno)", ["tv", "web"], True, True, False),
-            ("default (cookies+deno)", None, True, True, False),
+            ("default (cookies+deno)", None, True, True),
+            ("web_safari (cookies+deno)", ["web_safari"], True, True),
+            ("tv+web (cookies+deno)", ["tv", "web"], True, True),
         ])
     attempts.extend([
-        ("tv_embedded (deno)", ["tv_embedded"], False, True, False),
-        ("android_vr", ["android_vr"], False, False, False),
-        ("ios", ["ios"], False, False, False),
-        ("default (deno)", None, False, True, False),
+        ("tv_embedded (deno)", ["tv_embedded"], False, True),
+        ("android_vr", ["android_vr"], False, False),
+        ("ios", ["ios"], False, False),
+        ("default (deno)", None, False, True),
     ])
 
     last_err: Exception | None = None
-    for label, clients, use_cookies, with_js, skip_wp in attempts:
+    for label, clients, use_cookies, with_js in attempts:
         try:
-            with yt_dlp.YoutubeDL(_build_opts(clients=clients, use_cookies=use_cookies, with_js=with_js, skip_webpage=skip_wp)) as ydl:
+            with yt_dlp.YoutubeDL(_build_opts(clients=clients, use_cookies=use_cookies, with_js=with_js)) as ydl:
                 info = ydl.extract_info(youtube_url, download=False)
                 if _has_playable_video(info):
                     logger.info("yt-dlp succeeded via [%s]", label)
@@ -278,6 +274,12 @@ def _run_yt_dlp(youtube_url: str) -> dict[str, Any]:
         except Exception as exc:
             last_err = exc
             logger.warning("yt-dlp attempt [%s] failed: %s", label, exc)
+
+    if vid and cookie_path:
+        it_info = _extract_via_innertube(vid)
+        if _has_playable_video(it_info):
+            logger.info("Direct InnerTube API fallback succeeded for %s", vid)
+            return it_info
 
     raise RuntimeError(f"Could not extract YouTube streams: {last_err or 'No playable formats found'}")
 
