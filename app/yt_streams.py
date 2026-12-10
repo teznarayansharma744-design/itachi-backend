@@ -145,15 +145,38 @@ def _has_playable_video(info: dict[str, Any] | None) -> bool:
     return bool(info.get("url"))
 
 
+def _resolve_js_runtimes() -> dict[str, dict[str, str]]:
+    """Locate Deno (including the PyPI `deno` wheel) and/or Node for yt-dlp-ejs."""
+    import shutil
+
+    runtimes: dict[str, dict[str, str]] = {}
+    deno_path = None
+    try:
+        import deno  # type: ignore
+        deno_path = deno.find_deno_bin()
+    except Exception:
+        deno_path = shutil.which("deno")
+    if deno_path:
+        runtimes["deno"] = {"path": str(deno_path)}
+    else:
+        runtimes["deno"] = {}
+
+    node_path = shutil.which("node")
+    if node_path:
+        runtimes["node"] = {"path": str(node_path)}
+    return runtimes
+
+
 def _run_yt_dlp(youtube_url: str) -> dict[str, Any]:
     import yt_dlp
 
     cookie_path = _resolve_cookie_file()
+    js_runtimes = _resolve_js_runtimes()
 
     def _build_opts(
         clients: list[str] | None = None,
         use_cookies: bool = False,
-        with_js: bool = False,
+        with_js: bool = True,
     ) -> dict[str, Any]:
         opts: dict[str, Any] = {
             "quiet": True,
@@ -168,7 +191,7 @@ def _run_yt_dlp(youtube_url: str) -> dict[str, Any]:
             "retries": 2,
         }
         if with_js:
-            opts["js_runtimes"] = {"node": {}, "deno": {}}
+            opts["js_runtimes"] = js_runtimes
             opts["remote_components"] = ["ejs:github"]
         if clients:
             opts["extractor_args"] = {"youtube": {"player_client": clients}}
@@ -179,17 +202,13 @@ def _run_yt_dlp(youtube_url: str) -> dict[str, Any]:
     attempts: list[tuple[str, list[str] | None, bool, bool]] = []
     if cookie_path:
         attempts.extend([
-            ("tv+web+mweb (cookies)", ["tv", "web", "mweb"], True, False),
-            ("tv_embedded+web (cookies+js)", ["tv_embedded", "web"], True, True),
-            ("default (cookies)", None, True, False),
+            ("default (cookies+deno)", None, True, True),
+            ("web+mweb (cookies+deno)", ["web", "mweb"], True, True),
         ])
-    # Cloud-friendly clients that do not require JS challenges or PO tokens:
     attempts.extend([
-        ("android_vr", ["android_vr"], False, False),
-        ("tv_embedded+android_vr", ["tv_embedded", "android_vr"], False, False),
-        ("ios", ["ios"], False, False),
-        ("mweb+web", ["mweb", "web"], False, False),
-        ("default (no cookies)", None, False, False),
+        ("default (deno)", None, False, True),
+        ("web+mweb (deno)", ["web", "mweb"], False, True),
+        ("ios+mweb (no cookies)", ["ios", "mweb"], False, True),
     ])
 
     last_err: Exception | None = None
