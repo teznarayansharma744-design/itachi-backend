@@ -4,6 +4,14 @@ Render-hosted Telegram Stream Sync Bot (Webhook mode, just like reset_bot.py).
 Runs 24/7 inside the Render FastAPI server via Telegram Webhook — you never
 need to manually start or keep Termux open!
 
+Features:
+- Live visual progress bar ([████████░░░░░░░░] 50%) updating in real time with
+  Extracted, Remaining, Failed, Current Video ID, Elapsed/ETA, and Last Error.
+- Send your YouTube `cookies.txt` directly to the bot to save it permanently in
+  PostgreSQL DB (fixes Render datacenter IP 403 errors permanently).
+- One-tap buttons for Sync Pending, Force Refresh All, Delete Expired, Fix All
+  Thumbnail Durations, Clear All URLs, and Live Status.
+
 Render Environment Variables:
   STREAM_BOT_TOKEN      Bot token from @BotFather (required to enable)
   STREAM_BOT_OWNER_ID   Your Telegram numeric User ID (comma-separated allowed)
@@ -12,6 +20,7 @@ Render Environment Variables:
 from __future__ import annotations
 
 import hashlib
+import html
 import json
 import logging
 import os
@@ -60,6 +69,16 @@ def _call(method: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
     )
     with urllib.request.urlopen(req, timeout=15) as r:
         return json.loads(r.read().decode("utf-8", "ignore"))
+
+
+def _download_tg_file(file_id: str) -> str:
+    info = _call("getFile", {"file_id": file_id})
+    fpath = (info.get("result") or {}).get("file_path")
+    if not fpath:
+        raise RuntimeError("Could not get file path from Telegram.")
+    url = f"https://api.telegram.org/file/bot{TOKEN}/{fpath}"
+    with urllib.request.urlopen(url, timeout=20) as r:
+        return r.read().decode("utf-8", "ignore")
 
 
 def set_webhook() -> None:
@@ -119,6 +138,23 @@ def _answer_cb(cb_id: str, text: str = "") -> None:
         pass
 
 
+def _bar(done: int, total: int, width: int = 16) -> str:
+    if total <= 0:
+        return "░" * width + " 0%"
+    pct = min(100, max(0, int((done * 100) / total)))
+    filled = int((done * width) / total)
+    return "█" * filled + "░" * (width - filled) + f" {pct}%"
+
+
+def _fmt_dur(sec: float) -> str:
+    s = max(0, int(sec))
+    if s >= 3600:
+        return f"{s // 3600}h {(s % 3600) // 60}m {s % 60}s"
+    if s >= 60:
+        return f"{s // 60}m {s % 60}s"
+    return f"{s}s"
+
+
 def _keyboard() -> dict[str, Any]:
     return {
         "inline_keyboard": [
@@ -146,17 +182,19 @@ def _status_text() -> str:
     no_dur = sum(1 for it in items if int(it.get("duration") or 0) <= 0)
     st = yt_streams.get_streams_status()
     rem = int(st.get("next_refresh_in_s") or 0)
-    next_str = f"{rem // 3600}h {(rem % 3600) // 60}m {rem % 60}s" if valid else "Waiting for streams"
+    next_str = _fmt_dur(rem) if valid else "Waiting for streams"
+    cookies_str = "Loaded (OK)" if st.get("cookies_loaded") else "Not Set (send cookies.txt here!)"
     return (
         "<b>Itachi Stream Bot (Render 24/7)</b>\n\n"
+        f"<code>[{_bar(valid, total)}]</code>\n\n"
         f"<b>Total YouTube Videos:</b> {total}\n"
-        f"<b>Cached & Fresh:</b> {valid}\n"
-        f"<b>Pending / Expiring:</b> {pending}\n"
+        f"<b>Extracted & Fresh:</b> {valid}\n"
+        f"<b>Remaining / Pending:</b> {pending}\n"
         f"<b>Missing Thumbnail Duration:</b> {no_dur}\n"
-        f"<b>Cookies Loaded:</b> {'Yes' if st.get('cookies_loaded') else 'No'}\n"
-        f"<b>Auto 60s Pre-Expiry Refresh:</b> {next_str}\n"
+        f"<b>YouTube Cookies:</b> {cookies_str}\n"
+        f"<b>Next Auto-Refresh (60s before expiry):</b> {next_str}\n"
         f"<b>Worker:</b> {'Syncing...' if _is_syncing else 'Idle'}\n"
-        f"<b>Last Run:</b> {_last_summary}"
+        f"<b>Last Run:</b> {html.escape(_last_summary)}"
     )
 
 
@@ -166,73 +204,130 @@ def _run_sync_bg(chat_id: int, force_all: bool) -> None:
         _send(chat_id, "Ek sync already chal raha hai, thoda wait karo...")
         return
     _is_syncing = True
+    started = time.time()
     mid = _send(
         chat_id,
-        f"<b>{'Force ' if force_all else ''}Stream Sync started...</b>\nPurane expired URLs delete ho rahe hain...",
+        f"<b>{'Force ' if force_all else ''}Stream Extraction Starting...</b>\n"
+        f"<code>[{_bar(0, 1)}]</code>\n"
+        "Purane expired URLs delete ho rahe hain...",
     )
     try:
         deleted = yt_streams.clear_all_streams() if force_all else yt_streams.prune_expired_streams()
         items = yt_streams.list_sync_targets()
         pending = items if force_all else [it for it in items if it.get("needs_refresh")]
-        if not pending:
+        total = len(pending)
+
+        if total == 0:
             _last_summary = f"All {len(items)} already fresh"
             if mid:
-                _edit(chat_id, mid, f"<b>All {len(items)} videos already fresh!</b>\nExpired deleted: {deleted}", _keyboard())
+                _edit(
+                    chat_id,
+                    mid,
+                    f"<b>All {len(items)} videos already fresh!</b>\n"
+                    f"<code>[{_bar(len(items), max(1, len(items)))}]</code>\n"
+                    f"Expired Deleted: <b>{deleted}</b>",
+                    _keyboard(),
+                )
             return
 
         ok = 0
         failed = 0
-        last_edit = time.time()
+        last_err = ""
+        last_edit = 0.0
+
         for idx, it in enumerate(pending, 1):
             vid = it["video_id"]
             vurl = it.get("video_url") or f"https://www.youtube.com/watch?v={vid}"
+            rem = total - idx
+            elapsed = time.time() - started
+
+            # Show current video BEFORE extraction starts so user sees live movement immediately
+            if mid and (time.time() - last_edit >= 2.0 or idx == 1):
+                eta = (elapsed / max(1, idx - 1)) * (total - idx + 1) if idx > 1 else 0
+                eta_str = f" | ETA: ~{_fmt_dur(eta)}" if eta > 0 else ""
+                err_line = f"\n<b>Last Error:</b> <code>{html.escape(last_err[:120])}</code>" if last_err else ""
+                _edit(
+                    chat_id,
+                    mid,
+                    f"<b>Extracting YouTube Streams (Live)</b>\n\n"
+                    f"<code>[{_bar(idx - 1, total)}]</code>\n\n"
+                    f"<b>Extracted:</b> {ok}\n"
+                    f"<b>Failed:</b> {failed}\n"
+                    f"<b>Remaining:</b> {total - (idx - 1)} / {total}\n"
+                    f"<b>Current Video:</b> <code>{vid}</code>\n"
+                    f"<b>Elapsed:</b> {_fmt_dur(elapsed)}{eta_str}"
+                    f"{err_line}",
+                )
+                last_edit = time.time()
+
             try:
                 yt_streams.get_youtube_streams(vurl, vid, force_refresh=True)
                 ok += 1
             except Exception as exc:
                 failed += 1
+                last_err = str(exc)
                 logger.warning("streambot sync failed for %s: %s", vid, exc)
 
-            if mid and (time.time() - last_edit >= 3.0 or idx == len(pending)):
-                pct = int((idx * 100) / max(1, len(pending)))
+            # Live progress bar update every ~2 seconds & on final item
+            if mid and (time.time() - last_edit >= 2.0 or idx == total):
+                elapsed = time.time() - started
+                eta = (elapsed / idx) * rem if rem > 0 else 0
+                eta_str = f" | ETA: ~{_fmt_dur(eta)}" if rem > 0 else ""
+                err_line = f"\n<b>Last Error:</b> <code>{html.escape(last_err[:120])}</code>" if last_err else ""
                 _edit(
                     chat_id,
                     mid,
-                    f"<b>Syncing Streams ({pct}%)</b>\n"
-                    f"Progress: <code>{idx}/{len(pending)}</code>\n"
-                    f"Saved: <b>{ok}</b> | Failed: <b>{failed}</b>\n"
-                    f"Deleted Expired: <b>{deleted}</b>",
+                    f"<b>Extracting YouTube Streams (Live)</b>\n\n"
+                    f"<code>[{_bar(idx, total)}]</code>\n\n"
+                    f"<b>Extracted:</b> {ok}\n"
+                    f"<b>Failed:</b> {failed}\n"
+                    f"<b>Remaining:</b> {rem} / {total}\n"
+                    f"<b>Last Video:</b> <code>{vid}</code>\n"
+                    f"<b>Elapsed:</b> {_fmt_dur(elapsed)}{eta_str}"
+                    f"{err_line}",
                 )
                 last_edit = time.time()
-            time.sleep(0.5)
+            time.sleep(0.35)
 
-        _last_summary = f"Saved {ok}/{len(pending)}, Failed {failed}"
-        extra = ""
+        elapsed = time.time() - started
+        _last_summary = f"Extracted {ok}/{total}, Failed {failed} ({_fmt_dur(elapsed)})"
+        hint = ""
         if ok == 0 and failed > 0:
-            extra = (
-                "\n\n<i>Note: Render IP par YouTube 403 aa raha hai. "
-                "Render Environment me <code>YT_COOKIES_B64</code> ya <code>YT_PROXY</code> add karo, "
-                "ya naya Android APK install karo (usme phone se direct extraction chalta hai).</i>"
+            hint = (
+                "\n\n<b>Fix 403 on Render:</b> YouTube Render IP ko block kar raha hai.\n"
+                "Bas apna YouTube <code>cookies.txt</code> file isi bot me bhej do (ya Render me <code>YT_PROXY</code> set karo) "
+                "— uske baad 100% videos extract hone lagenge!"
             )
+        final_text = (
+            f"<b>Stream Sync Complete!</b>\n\n"
+            f"<code>[{_bar(total, total)}]</code>\n\n"
+            f"<b>Extracted (All Qualities):</b> {ok}\n"
+            f"<b>Failed:</b> {failed}\n"
+            f"<b>Remaining:</b> 0 / {total}\n"
+            f"<b>Expired Deleted:</b> {deleted}\n"
+            f"<b>Time Taken:</b> {_fmt_dur(elapsed)}"
+            f"{hint}"
+        )
         if mid:
-            _edit(
-                chat_id,
-                mid,
-                f"<b>Stream Sync Complete</b>\n\n"
-                f"<b>Saved:</b> {ok}/{len(pending)}\n"
-                f"<b>Failed:</b> {failed}\n"
-                f"<b>Expired Deleted:</b> {deleted}{extra}",
-                _keyboard(),
-            )
+            _edit(chat_id, mid, final_text, _keyboard())
+        else:
+            _send(chat_id, final_text, _keyboard())
     finally:
         _is_syncing = False
         _sync_lock.release()
 
 
 def _run_durations_bg(chat_id: int) -> None:
-    mid = _send(chat_id, "<b>Fetching missing thumbnail durations...</b>")
+    mid = _send(
+        chat_id,
+        f"<b>Backfilling Thumbnail Durations...</b>\n<code>[{_bar(0, 1)}]</code>",
+    )
     updated = yt_streams.backfill_missing_durations()
-    text = f"<b>Thumbnail Durations Updated!</b>\nUpdated <b>{updated}</b> lectures in database."
+    text = (
+        f"<b>Thumbnail Durations Updated!</b>\n\n"
+        f"<code>[{_bar(1, 1)}]</code>\n\n"
+        f"Updated <b>{updated}</b> lectures in database. App refresh karte hi sabhi thumbnails par duration dikhega!"
+    )
     if mid:
         _edit(chat_id, mid, text, _keyboard())
     else:
@@ -252,15 +347,17 @@ def _handle_command(chat_id: int, text: str) -> None:
         _send(
             chat_id,
             "<b>Itachi Stream Bot — Render 24/7</b>\n\n"
-            "Ye bot seedha aapke Render server ke andar 24/7 chalta hai (OTP bot ki tarah) — "
-            "kabhi alag se start nahi karna padega.\n\n"
+            "Ye bot aapke Render server ke andar 24/7 chalta hai — live progress bar ke saath "
+            "sabhi YouTube lectures ki saari qualities extract karta hai, expired URLs delete karta hai, "
+            "aur expire hone se <b>60s pehle</b> auto-refresh karta hai.\n\n"
             "<b>Commands:</b>\n"
-            "/status — Live DB, cache & expiry status\n"
-            "/sync — Pending/expiring videos sync karo\n"
+            "/status — Live progress bar, DB & expiry status\n"
+            "/sync — Pending videos extract karo (live progress bar)\n"
             "/force_sync — Sabhi URLs revoke karke fresh extract karo\n"
             "/prune — Expired URLs delete karo\n"
             "/durations — Sabhi missing thumbnail durations fill karo\n"
-            "/clear — Sabhi cached URLs delete karo",
+            "/clear — Sabhi cached URLs delete karo\n\n"
+            "<i>Tip: Agar Render IP par YouTube 403 aaye, to seedha apna <code>cookies.txt</code> file is chat me bhej do — bot use permanently DB me save kar lega!</i>",
             _keyboard(),
         )
     elif cmd == "/status":
@@ -303,7 +400,7 @@ async def telegram_webhook(secret: str, request: Request):
             _answer_cb(cb_id, "Loading status...")
             _send(chat_id, _status_text(), _keyboard())
         elif data == "sync":
-            _answer_cb(cb_id, "Starting sync...")
+            _answer_cb(cb_id, "Starting live sync...")
             threading.Thread(target=_run_sync_bg, args=(chat_id, False), daemon=True).start()
         elif data == "force_sync":
             _answer_cb(cb_id, "Force refreshing...")
@@ -325,8 +422,35 @@ async def telegram_webhook(secret: str, request: Request):
         msg = upd["message"]
         from_id = (msg.get("from") or {}).get("id")
         chat_id = (msg.get("chat") or {}).get("id")
+        if not chat_id:
+            return {"ok": True}
+
+        # Handle cookies.txt document upload directly in Telegram!
+        doc = msg.get("document")
+        if doc:
+            if not _is_owner(from_id):
+                _send(chat_id, "Access denied. Owner only bot.")
+                return {"ok": True}
+            fname = (doc.get("file_name") or "").lower()
+            if fname.endswith(".txt"):
+                try:
+                    raw = _download_tg_file(doc["file_id"])
+                    if "youtube.com" not in raw and "Netscape" not in raw:
+                        _send(chat_id, "Ye valid YouTube <code>cookies.txt</code> file nahi lag rahi (Netscape format chahiye).")
+                    else:
+                        cnt = yt_streams.save_cookies_text(raw)
+                        _send(
+                            chat_id,
+                            f"<b>YouTube Cookies Saved Permanently ({cnt} entries)!</b>\n"
+                            "Ab <b>Sync Pending Now</b> dabao — Render se bina 403 ke sabhi videos extract ho jayenge!",
+                            _keyboard(),
+                        )
+                except Exception as exc:
+                    _send(chat_id, f"Cookies save failed: <code>{html.escape(str(exc))}</code>")
+            return {"ok": True}
+
         text = (msg.get("text") or "").strip()
-        if chat_id and text.startswith("/"):
+        if text.startswith("/"):
             if not _is_owner(from_id):
                 _send(chat_id, "Access denied. Owner only bot.")
             else:

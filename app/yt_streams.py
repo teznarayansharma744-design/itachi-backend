@@ -87,6 +87,20 @@ def _resolve_cookie_file() -> str | None:
             except Exception as exc:
                 logger.warning("Failed to decode YT cookies env: %s", exc)
 
+        # Check PostgreSQL Setting("yt_cookies_txt") uploaded via Telegram Stream Bot
+        try:
+            from .db import SessionLocal, Setting
+            with SessionLocal() as db:
+                row = db.get(Setting, "yt_cookies_txt")
+                if row and (row.value or "").strip():
+                    path = os.path.join(tempfile.gettempdir(), "itachi_yt_cookies.txt")
+                    with open(path, "w", encoding="utf-8") as f:
+                        f.write(row.value)
+                    _resolved_cookie_path = path
+                    return path
+        except Exception as exc:
+            logger.debug("DB cookies lookup skipped: %s", exc)
+
         for candidate in (
             os.environ.get("YT_COOKIES_PATH", "").strip(),
             os.path.join(os.getcwd(), "cookies.txt"),
@@ -96,6 +110,32 @@ def _resolve_cookie_file() -> str | None:
                 _resolved_cookie_path = candidate
                 return candidate
         return None
+
+
+def save_cookies_text(content: str) -> int:
+    """Persist Netscape cookies.txt in PostgreSQL DB & temp file for immediate yt-dlp use."""
+    global _resolved_cookie_path
+    cleaned = (content or "").strip()
+    if not cleaned:
+        raise ValueError("Empty cookies file.")
+    from .db import SessionLocal, Setting
+
+    with SessionLocal() as db:
+        row = db.get(Setting, "yt_cookies_txt")
+        if row is None:
+            db.add(Setting(key="yt_cookies_txt", value=cleaned))
+        else:
+            row.value = cleaned
+        db.commit()
+
+    path = os.path.join(tempfile.gettempdir(), "itachi_yt_cookies.txt")
+    with _cookie_file_lock:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(cleaned)
+        _resolved_cookie_path = path
+    lines = sum(1 for ln in cleaned.splitlines() if ln.strip() and not ln.startswith("#"))
+    logger.info("Saved %d YouTube cookie entries to DB.", lines)
+    return lines
 
 
 def format_size(num_bytes: int | float | None) -> str:
@@ -168,17 +208,16 @@ def _resolve_js_runtimes() -> dict[str, dict[str, str]]:
 
 
 def _run_yt_dlp(youtube_url: str) -> dict[str, Any]:
-    # Try fast direct YouTube InnerTube API first (no webpage scraping, no new_player_ytcfg crash).
+    cookie_path = _resolve_cookie_file()
     vid = youtube_id(youtube_url)
-    if vid:
+    # When cookies are NOT configured, try fast direct InnerTube first.
+    if vid and not cookie_path:
         it_info = _extract_via_innertube(vid)
         if _has_playable_video(it_info):
             logger.info("Direct InnerTube API succeeded for %s", vid)
             return it_info
 
     import yt_dlp
-
-    cookie_path = _resolve_cookie_file()
     js_runtimes = _resolve_js_runtimes()
 
     def _build_opts(
@@ -222,9 +261,9 @@ def _run_yt_dlp(youtube_url: str) -> dict[str, Any]:
             ("default (cookies+deno)", None, True, True, False),
         ])
     attempts.extend([
-        ("android (api-only)", ["android"], False, False, True),
-        ("ios (api-only)", ["ios"], False, False, True),
-        ("tv (api-only+deno)", ["tv"], False, True, True),
+        ("tv_embedded (deno)", ["tv_embedded"], False, True, False),
+        ("android_vr", ["android_vr"], False, False, False),
+        ("ios", ["ios"], False, False, False),
         ("default (deno)", None, False, True, False),
     ])
 
