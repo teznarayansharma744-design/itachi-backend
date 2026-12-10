@@ -168,6 +168,14 @@ def _resolve_js_runtimes() -> dict[str, dict[str, str]]:
 
 
 def _run_yt_dlp(youtube_url: str) -> dict[str, Any]:
+    # Try fast direct YouTube InnerTube API first (no webpage scraping, no new_player_ytcfg crash).
+    vid = youtube_id(youtube_url)
+    if vid:
+        it_info = _extract_via_innertube(vid)
+        if _has_playable_video(it_info):
+            logger.info("Direct InnerTube API succeeded for %s", vid)
+            return it_info
+
     import yt_dlp
 
     cookie_path = _resolve_cookie_file()
@@ -204,8 +212,6 @@ def _run_yt_dlp(youtube_url: str) -> dict[str, Any]:
             opts["cookiefile"] = cookie_path
         return opts
 
-    # Avoid `mweb` (triggers new_player_ytcfg crash on consent walls).
-    # Use player_skip=['webpage','configs'] on mobile/TV API clients to bypass Render datacenter webpage blocks.
     attempts: list[tuple[str, list[str] | None, bool, bool, bool]] = []
     if cookie_path:
         attempts.extend([
@@ -213,15 +219,13 @@ def _run_yt_dlp(youtube_url: str) -> dict[str, Any]:
             ("default (cookies+deno)", None, True, True, False),
         ])
     attempts.extend([
-        ("ios (api-only)", ["ios"], False, False, True),
         ("android (api-only)", ["android"], False, False, True),
+        ("ios (api-only)", ["ios"], False, False, True),
         ("tv (api-only+deno)", ["tv"], False, True, True),
         ("default (deno)", None, False, True, False),
     ])
 
     last_err: Exception | None = None
-    best_fallback: dict[str, Any] | None = None
-
     for label, clients, use_cookies, with_js, skip_wp in attempts:
         try:
             with yt_dlp.YoutubeDL(_build_opts(clients=clients, use_cookies=use_cookies, with_js=with_js, skip_webpage=skip_wp)) as ydl:
@@ -229,48 +233,34 @@ def _run_yt_dlp(youtube_url: str) -> dict[str, Any]:
                 if _has_playable_video(info):
                     logger.info("yt-dlp succeeded via [%s]", label)
                     return info
-                if info and (info.get("formats") or info.get("url")) and best_fallback is None:
-                    best_fallback = info
         except Exception as exc:
             last_err = exc
             logger.warning("yt-dlp attempt [%s] failed: %s", label, exc)
-
-    # Final fallback: Direct YouTube InnerTube player API (no webpage scraping)
-    vid = youtube_id(youtube_url)
-    if vid:
-        it_info = _extract_via_innertube(vid)
-        if _has_playable_video(it_info):
-            logger.info("Direct InnerTube API fallback succeeded for %s", vid)
-            return it_info
-
-    if best_fallback is not None:
-        return best_fallback
 
     raise RuntimeError(f"Could not extract YouTube streams: {last_err or 'No playable formats found'}")
 
 
 def _extract_via_innertube(video_id: str) -> dict[str, Any] | None:
-    """Direct YouTube InnerTube /youtubei/v1/player fallback when yt-dlp webpage extraction is blocked."""
+    """Direct YouTube InnerTube /youtubei/v1/player using modern ANDROID/IOS client headers."""
     import urllib.request
 
     clients = [
         (
             "ANDROID",
-            {"clientName": "ANDROID", "clientVersion": "19.29.37", "androidSdkVersion": 34, "hl": "en", "gl": "IN"},
-            "com.google.android.youtube/19.29.37 (Linux; U; Android 14) gzip",
+            "3",
+            "20.10.38",
+            {"clientName": "ANDROID", "clientVersion": "20.10.38", "androidSdkVersion": 34, "hl": "en", "gl": "IN"},
+            "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip",
         ),
         (
             "IOS",
-            {"clientName": "IOS", "clientVersion": "19.29.1", "deviceModel": "iPhone16,2", "hl": "en", "gl": "IN"},
-            "com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X)",
-        ),
-        (
-            "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
-            {"clientName": "TVHTML5_SIMPLY_EMBEDDED_PLAYER", "clientVersion": "2.0", "hl": "en", "gl": "IN"},
-            "Mozilla/5.0 (SMART-TV; Linux; Tizen 6.0) AppleWebKit/537.36",
+            "5",
+            "20.10.4",
+            {"clientName": "IOS", "clientVersion": "20.10.4", "deviceMake": "Apple", "deviceModel": "iPhone16,2", "osName": "iPhone", "osVersion": "18.3.2.22D82", "hl": "en", "gl": "IN"},
+            "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)",
         ),
     ]
-    for name, ctx, ua in clients:
+    for name, cid, cver, ctx, ua in clients:
         try:
             payload = {
                 "videoId": video_id,
@@ -278,12 +268,16 @@ def _extract_via_innertube(video_id: str) -> dict[str, Any] | None:
                 "racyCheckOk": True,
                 "context": {"client": ctx},
             }
-            if name == "TVHTML5_SIMPLY_EMBEDDED_PLAYER":
-                payload["context"]["thirdParty"] = {"embedUrl": "https://www.youtube.com/"}
             req = urllib.request.Request(
                 "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
                 data=json.dumps(payload).encode("utf-8"),
-                headers={"Content-Type": "application/json", "User-Agent": ua},
+                headers={
+                    "Content-Type": "application/json",
+                    "User-Agent": ua,
+                    "X-YouTube-Client-Name": cid,
+                    "X-YouTube-Client-Version": cver,
+                    "Origin": "https://www.youtube.com",
+                },
             )
             with urllib.request.urlopen(req, timeout=15) as resp:
                 data = json.loads(resp.read().decode("utf-8", "ignore"))
@@ -299,7 +293,7 @@ def _extract_via_innertube(video_id: str) -> dict[str, Any] | None:
                 is_aud = mime.startswith("audio/")
                 ext = "mp4" if "mp4" in mime else ("webm" if "webm" in mime else ("m4a" if is_aud else "mp4"))
                 has_both = is_vid and ("mp4a" in mime or "opus" in mime or f.get("audioQuality"))
-                vcodec = "avc1" if ("avc" in mime or is_vid) else "none"
+                vcodec = "avc1" if ("avc" in mime or (is_vid and "av01" not in mime)) else ("av01" if is_vid else "none")
                 acodec = "mp4a" if (is_aud or has_both) else "none"
                 fmts.append({
                     "url": u,
@@ -333,7 +327,7 @@ def _extract_via_innertube(video_id: str) -> dict[str, Any] | None:
                     "formats": fmts,
                 }
         except Exception as exc:
-            logger.warning("InnerTube fallback [%s] failed for %s: %s", name, video_id, exc)
+            logger.warning("InnerTube [%s] failed for %s: %s", name, video_id, exc)
     return None
 
 
@@ -476,6 +470,12 @@ def _extract_sync(youtube_url: str, video_id: str) -> dict[str, Any]:
         )
         if ts and ts > now
     ]
+    if duration > 0:
+        _update_lecture_duration_in_db(video_id, duration)
+
+    if not streams:
+        raise RuntimeError(f"No playable video streams found for {video_id}")
+
     expires_at = min(expires) if expires else now + DEFAULT_EXPIRY_SECONDS
 
     return {
@@ -704,8 +704,91 @@ def _worker_loop() -> None:
         _worker_wake.wait(timeout=sleep_for)
 
 
+def _update_lecture_duration_in_db(video_id: str, duration: int) -> None:
+    if not video_id or duration <= 0:
+        return
+    try:
+        from sqlalchemy import select
+        from .db import Lecture, SessionLocal
+
+        with SessionLocal() as db:
+            rows = db.scalars(
+                select(Lecture).where(Lecture.video_url.is_not(None))
+            ).all()
+            changed = False
+            for lec in rows:
+                if (lec.duration or 0) <= 0 and youtube_id(lec.video_url) == video_id:
+                    lec.duration = int(duration)
+                    changed = True
+            if changed:
+                db.commit()
+    except Exception as exc:
+        logger.debug("Duration DB update skipped for %s: %s", video_id, exc)
+
+
+def _fetch_duration_from_watch_page(video_id: str) -> int:
+    """Fast lightweight fetch of YouTube video lengthSeconds from public watch page."""
+    import urllib.request
+
+    try:
+        req = urllib.request.Request(
+            f"https://www.youtube.com/watch?v={video_id}",
+            headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+                "Accept-Language": "en-US,en;q=0.9",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            html = resp.read().decode("utf-8", "ignore")
+        m = re.search(r'"lengthSeconds":"(\d+)"', html)
+        if m:
+            return int(m.group(1))
+    except Exception as exc:
+        logger.debug("Duration fetch failed for %s: %s", video_id, exc)
+    return 0
+
+
+def backfill_missing_durations() -> int:
+    """Populate Lecture.duration in DB for all YouTube lectures missing duration so thumbnails show length."""
+    updated = 0
+    try:
+        from sqlalchemy import select
+        from .db import Lecture, SessionLocal
+
+        with SessionLocal() as db:
+            rows = db.scalars(
+                select(Lecture).where(Lecture.video_url.is_not(None))
+            ).all()
+            missing = [(lec.id, youtube_id(lec.video_url)) for lec in rows if (lec.duration or 0) <= 0]
+            missing = [(lid, vid) for lid, vid in missing if vid]
+
+        if not missing:
+            return 0
+        logger.info("Backfilling thumbnail durations for %d YouTube lectures...", len(missing))
+        seen_dur: dict[str, int] = {}
+        for lid, vid in missing:
+            if _worker_stop.is_set():
+                break
+            dur = seen_dur.get(vid)
+            if dur is None:
+                dur = _fetch_duration_from_watch_page(vid)
+                seen_dur[vid] = dur
+                time.sleep(0.25)
+            if dur and dur > 0:
+                with SessionLocal() as db:
+                    lec = db.get(Lecture, lid)
+                    if lec and (lec.duration or 0) <= 0:
+                        lec.duration = dur
+                        db.commit()
+                        updated += 1
+        logger.info("Duration backfill complete: updated %d / %d lectures.", updated, len(missing))
+    except Exception as exc:
+        logger.warning("Duration backfill error: %s", exc)
+    return updated
+
+
 def start_background_worker() -> None:
-    """Start the proactive background stream pre-warmer thread (idempotent)."""
+    """Start the proactive background stream pre-warmer & duration backfill threads (idempotent)."""
     global _worker_thread
     with _worker_lock:
         if _worker_thread and _worker_thread.is_alive():
@@ -714,6 +797,7 @@ def start_background_worker() -> None:
         _worker_wake.clear()
         _worker_thread = threading.Thread(target=_worker_loop, name="yt-stream-prewarmer", daemon=True)
         _worker_thread.start()
+        threading.Thread(target=backfill_missing_durations, name="yt-duration-backfill", daemon=True).start()
 
 
 def stop_background_worker() -> None:

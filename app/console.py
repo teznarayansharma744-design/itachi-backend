@@ -42,7 +42,7 @@ def install_log_handler() -> None:
     handler.setLevel(logging.INFO)
     handler.setFormatter(logging.Formatter("%(message)s"))
 
-    for logger_name in ("", "uvicorn", "uvicorn.error", "uvicorn.access", "app", "app.yt_streams"):
+    for logger_name in ("", "uvicorn", "uvicorn.error", "uvicorn.access"):
         lg = logging.getLogger(logger_name)
         if not any(isinstance(h, _RingBufferHandler) for h in lg.handlers):
             lg.addHandler(handler)
@@ -84,6 +84,7 @@ def run_command(raw_cmd: str) -> dict:
                 "  clear-logs      Clear in-memory log buffer\n"
                 "  clear-urls      Remove all cached stream URLs (RAM + DB)\n"
                 "  refresh-urls    Re-extract all YouTube lecture streams now\n"
+                "  fix-durations   Backfill missing video durations on thumbnails\n"
                 "  yt-test <id>    Test stream extraction for a YouTube video ID\n"
                 "  <shell cmd>     Run any Linux/Python shell command (e.g. yt-dlp --version, df -h)\n"
             ),
@@ -112,6 +113,11 @@ def run_command(raw_cmd: str) -> dict:
         from . import yt_streams
         n = yt_streams.clear_all_streams()
         return {"exit_code": 0, "output": f"Removed {n} cached stream URLs (RAM + DB)."}
+
+    if head == "fix-durations":
+        from . import yt_streams
+        updated = yt_streams.backfill_missing_durations()
+        return {"exit_code": 0, "output": f"Updated durations for {updated} lectures."}
 
     if head == "refresh-urls":
         from . import yt_streams
