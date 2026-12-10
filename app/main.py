@@ -9,7 +9,7 @@ from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 
-from . import config, console, reset_bot, stream_bot, tg_client, yt_streams
+from . import config, console, link_dl, reset_bot, stream_bot, tg_client, yt_streams
 
 console.install_log_handler()
 from .admin import router as admin_router
@@ -24,6 +24,7 @@ async def lifespan(app: FastAPI):
         raise RuntimeError("Set SECRET_KEY in the environment.")
     init_db()
     yt_streams.start_background_worker()
+    link_dl.start_cleanup_worker()
     set_telegram_webhook()  # best effort, only if the shop bot is configured
     reset_bot.set_webhook()  # same for the password-reset bot
     stream_bot.set_webhook()  # Render-hosted 24/7 Telegram stream sync bot
@@ -39,6 +40,7 @@ app.include_router(admin_router)
 app.include_router(shop_router)
 app.include_router(reset_bot.router)
 app.include_router(stream_bot.router)
+app.include_router(link_dl.router)
 
 
 @app.get("/health")
