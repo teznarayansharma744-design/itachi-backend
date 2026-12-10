@@ -765,7 +765,7 @@ def _extract_terabox(url: str, base_url: str) -> dict[str, Any]:
     def _find_js_token(html_text: str) -> str:
         for pat in (
             r"fn%28%22([A-Fa-f0-9]{16,})%22%29",
-            r'jsToken["']?\s*[:=]\s*["']([A-Fa-f0-9]{16,})',
+            r'jsToken["\']?\s*[:=]\s*["\']([A-Fa-f0-9]{16,})',
             r"jsToken=([A-Fa-f0-9]{16,})",
         ):
             mm = re.search(pat, html_text)
