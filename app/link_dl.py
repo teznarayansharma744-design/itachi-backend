@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import logging
 import mimetypes
 import os
@@ -27,7 +28,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any, Iterator
-from urllib.parse import unquote, urlsplit
+from urllib.parse import unquote, urljoin, urlsplit
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
@@ -220,6 +221,13 @@ def _extract_info(url: str) -> dict[str, Any]:
     if proxy:
         opts["proxy"] = proxy
 
+    # Enable Chrome TLS impersonation (fixes TikTok & Cloudflare-protected sites)
+    try:
+        from yt_dlp.networking.impersonate import ImpersonateTarget
+        opts["impersonate"] = ImpersonateTarget("chrome")
+    except Exception:
+        pass
+
     # Apply YouTube cookies if configured on the server
     if "youtube.com" in url.lower() or "youtu.be" in url.lower():
         cookie_path = yt_streams._cookie_file() if hasattr(yt_streams, "_cookie_file") else None
@@ -355,6 +363,161 @@ def _build_qualities(info: dict[str, Any], base_url: str, title: str) -> list[di
     return qualities
 
 
+
+
+_XH_HOST_RE = re.compile(r"(^|\.)xhamster\d*\.(com|desi|one|tv|xxx|live|porn|sex)$", re.IGNORECASE)
+_XH_M3U8_RE = re.compile(r'https://[^"\'<>\s]*?_TPL_\.(?:h264|av1)\.mp4\.m3u8[^"\'<>\s]*')
+
+
+def _is_xhamster_url(url: str) -> bool:
+    host = (urlsplit(url).hostname or "").lower()
+    return bool(_XH_HOST_RE.search(host)) or "xhamster" in host
+
+
+def _http_get_text(url: str, headers: dict[str, str], timeout: int = 22) -> str:
+    """Fetch HTML/M3U8 with Chrome TLS impersonation (curl_cffi) + optional DL_PROXY."""
+    proxy = _proxy_url()
+    try:
+        from curl_cffi import requests as cffi_req
+        proxies = {"http": proxy, "https": proxy} if proxy else None
+        resp = cffi_req.get(
+            url,
+            headers=headers,
+            proxies=proxies,
+            impersonate="chrome",
+            timeout=timeout,
+            allow_redirects=True,
+        )
+        if resp.status_code >= 400:
+            raise RuntimeError(f"HTTP {resp.status_code}")
+        return resp.text
+    except ImportError:
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        if proxy:
+            opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler({"http": proxy, "https": proxy})
+            )
+            with opener.open(req, timeout=timeout) as r:
+                return r.read().decode("utf-8", errors="ignore")
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.read().decode("utf-8", errors="ignore")
+
+
+def _extract_xhamster_fallback(url: str, base_url: str) -> dict[str, Any]:
+    """
+    Zero-storage xHamster extractor modeled on EchterAlsFake/unofficial-api-for-xhamster.
+    Uses curl_cffi Chrome impersonation + DL_PROXY to extract direct MP4 and HLS (.m3u8) URLs.
+    """
+    xh_headers = {
+        "Referer": "https://www.xhamster.com/",
+        "Accept-Language": "en-US,en;q=0.9",
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        ),
+    }
+    html = _http_get_text(url, xh_headers)
+
+    initials: dict[str, Any] = {}
+    m_init = re.search(r"window\.initials\s*=\s*(\{.*?\})\s*;\s*</script>", html, re.DOTALL)
+    if m_init:
+        try:
+            initials = json.loads(m_init.group(1))
+        except Exception:
+            initials = {}
+
+    video_model = initials.get("videoModel") if isinstance(initials, dict) else {}
+    if not isinstance(video_model, dict):
+        video_model = {}
+
+    title = str(video_model.get("title") or "").strip()
+    if not title:
+        mt = re.search(r"""<meta\s+property=["']og:title["']\s+content=["'](.*?)["']""", html, re.IGNORECASE)
+        title = mt.group(1).strip() if mt else "xHamster Video"
+    duration = int(video_model.get("duration") or 0)
+    thumb = str(video_model.get("thumbURL") or "")
+    if not thumb:
+        mth = re.search(r"""<meta\s+property=["']og:image["']\s+content=["'](.*?)["']""", html, re.IGNORECASE)
+        thumb = mth.group(1).strip() if mth else ""
+
+    qualities: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    def _add_q(fid: str, label: str, ext: str, direct_u: str) -> None:
+        u = (direct_u or "").replace("\\/", "/").strip()
+        if not u.startswith("http") or u in seen:
+            return
+        seen.add(u)
+        stream_u, dl_u, exp = _register_token(base_url, u, xh_headers, title, ext)
+        qualities.append({
+            "format_id": fid,
+            "label": label,
+            "ext": ext,
+            "size": "",
+            "kind": "combined",
+            "direct_url": u,
+            "stream_url": stream_u,
+            "download_url": dl_u,
+            "expires_at": exp,
+            "expires_in": DL_EXPIRE_SECONDS,
+        })
+
+    # 1. Direct MP4 qualities from xplayerSettings.sources.standard.h264 (best for Download & Play)
+    xp = initials.get("xplayerSettings") if isinstance(initials, dict) else {}
+    sources = xp.get("sources") if isinstance(xp, dict) else {}
+    if isinstance(sources, dict):
+        std = sources.get("standard")
+        if isinstance(std, dict):
+            h264_list = std.get("h264") or std.get("mp4") or []
+            if isinstance(h264_list, list):
+                def _q_sort(item: Any) -> int:
+                    if not isinstance(item, dict):
+                        return 0
+                    qm = re.search(r"(\d+)", str(item.get("quality") or item.get("label") or "0"))
+                    return int(qm.group(1)) if qm else 0
+                for item in sorted(h264_list, key=_q_sort, reverse=True):
+                    if not isinstance(item, dict):
+                        continue
+                    u = str(item.get("url") or item.get("fallback") or "")
+                    lbl = str(item.get("label") or item.get("quality") or "MP4")
+                    _add_q(f"xh_mp4_{lbl}", f"{lbl} (MP4)", "mp4", u)
+
+        # 2. HLS (.m3u8) master URL from xplayerSettings.sources.hls
+        hls = sources.get("hls")
+        if isinstance(hls, dict):
+            for codec in ("h264", "av1"):
+                cobj = hls.get(codec)
+                if isinstance(cobj, dict) and cobj.get("url"):
+                    _add_q(f"xh_hls_{codec}", f"HLS Auto ({codec.upper()})", "m3u8", str(cobj["url"]))
+
+    # 3. <link rel="preload" href="...m3u8"> and regex fallbacks (same as unofficial-api-for-xhamster)
+    m_pre = re.search(r'<link[^>]+rel=["\']preload["\'][^>]+href=["\']([^"\']+\.m3u8[^"\']*)["\']', html, re.IGNORECASE)
+    if m_pre:
+        _add_q("xh_preload", "HLS Auto (Best)", "m3u8", m_pre.group(1))
+
+    m_tpl = _XH_M3U8_RE.search(html)
+    if m_tpl:
+        _add_q("xh_tpl", "HLS Stream", "m3u8", m_tpl.group(0))
+
+    if not qualities:
+        m_broad = re.search(r'https?://[^\s"\'<>]+\.m3u8[^\s"\'<>]*', html)
+        if m_broad:
+            _add_q("xh_m3u8", "HLS Stream", "m3u8", m_broad.group(0))
+
+    if not qualities:
+        raise HTTPException(422, "Could not extract xHamster video streams. Verify DL_PROXY is active in Render.")
+
+    return {
+        "title": title,
+        "site": "xHamster",
+        "duration": duration,
+        "thumbnail": thumb,
+        "storage_mb": 0,
+        "expires_in": DL_EXPIRE_SECONDS,
+        "qualities": qualities,
+    }
+
+
 class UrlRequest(BaseModel):
     url: str = Field(..., min_length=4, max_length=2000)
 
@@ -410,11 +573,24 @@ def dl_extract(body: UrlRequest, request: Request) -> dict[str, Any]:
             ],
         }
 
+    if _is_xhamster_url(url):
+        try:
+            return _extract_xhamster_fallback(url, base)
+        except HTTPException:
+            pass
+        except Exception as xh_err:
+            logger.warning("xHamster direct extractor fallback failed, trying yt-dlp: %s", xh_err)
+
     try:
         info = _extract_info(url)
     except HTTPException:
         raise
     except Exception as e:
+        if _is_xhamster_url(url):
+            try:
+                return _extract_xhamster_fallback(url, base)
+            except Exception as xh_err:
+                raise HTTPException(422, f"xHamster extract failed: {str(xh_err)[:180]}")
         msg = str(e)
         if "Sign in to confirm" in msg or "bot" in msg.lower():
             raise HTTPException(
@@ -499,6 +675,29 @@ def dl_stream(
     if download:
         fname = _safe_filename(entry.get("title", "video"), entry.get("ext", "mp4"))
         resp_headers["Content-Disposition"] = f'attachment; filename="{fname}"'
+
+    if entry.get("ext") == "m3u8" or "mpegurl" in ctype.lower() or target_url.split("?")[0].endswith(".m3u8"):
+        try:
+            raw_m3u8 = upstream.read().decode("utf-8", errors="ignore")
+        finally:
+            try:
+                upstream.close()
+            except Exception:
+                pass
+        fixed_lines = []
+        for line in raw_m3u8.splitlines():
+            s = line.strip()
+            if s and not s.startswith("#") and not s.startswith("http"):
+                fixed_lines.append(urljoin(target_url, s))
+            else:
+                fixed_lines.append(line)
+        body_bytes = ("\n".join(fixed_lines) + "\n").encode("utf-8")
+        return StreamingResponse(
+            iter([body_bytes]),
+            status_code=200,
+            media_type="application/vnd.apple.mpegurl",
+            headers={"Cache-Control": "no-store", "Content-Length": str(len(body_bytes))},
+        )
 
     def _iter_chunks() -> Iterator[bytes]:
         try:
