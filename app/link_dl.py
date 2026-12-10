@@ -29,7 +29,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any, Iterator
-from urllib.parse import unquote, urljoin, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urljoin, urlsplit
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
@@ -230,8 +230,13 @@ def _extract_info(url: str) -> dict[str, Any]:
     except Exception:
         pass
 
-    # Apply YouTube cookies if configured on the server
+    # YouTube: prefer android_vr / tv_embedded (avoids poToken 403) + cookies if configured
     if "youtube.com" in url.lower() or "youtu.be" in url.lower():
+        opts["extractor_args"] = {
+            "youtube": {
+                "player_client": ["android_vr", "tv_embedded", "web"],
+            }
+        }
         cookie_path = yt_streams._cookie_file() if hasattr(yt_streams, "_cookie_file") else None
         if cookie_path:
             opts["cookiefile"] = cookie_path
@@ -546,6 +551,236 @@ def _extract_xhamster_fallback(url: str, base_url: str) -> dict[str, Any]:
     }
 
 
+
+
+def _is_tiktok_url(url: str) -> bool:
+    host = (urlsplit(url).hostname or "").lower()
+    return "tiktok.com" in host
+
+
+def _is_telegram_url(url: str) -> bool:
+    host = (urlsplit(url).hostname or "").lower()
+    return host in ("t.me", "telegram.me", "telegram.dog") or host.endswith(".t.me")
+
+
+_TERABOX_DOMAINS = (
+    "terabox.com", "teraboxapp.com", "1024tera.com", "1024terabox.com",
+    "teraboxlink.com", "terasharelink.com", "4funbox.com", "mirrobox.com",
+    "nephobox.com", "freeterabox.com", "momerybox.com", "tibibox.com",
+)
+
+
+def _is_terabox_url(url: str) -> bool:
+    host = (urlsplit(url).hostname or "").lower()
+    return any(host == d or host.endswith("." + d) for d in _TERABOX_DOMAINS)
+
+
+def _extract_tiktok_tikwm(url: str, base_url: str) -> dict[str, Any]:
+    """Fast watermark-free HD TikTok extractor via TikWM public API (0 MB server disk)."""
+    api_url = f"https://www.tikwm.com/api/?url={quote(url, safe='')}&hd=1"
+    hdrs = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Accept": "application/json",
+    }
+    raw = _http_get_text(api_url, hdrs, timeout=20)
+    payload = json.loads(raw)
+    if not isinstance(payload, dict) or payload.get("code") != 0 or not isinstance(payload.get("data"), dict):
+        raise RuntimeError(str(payload.get("msg") or "TikWM returned no data"))
+    d = payload["data"]
+    title = str(d.get("title") or "TikTok Video").strip()
+    duration = int(d.get("duration") or 0)
+    thumb = str(d.get("cover") or d.get("origin_cover") or "")
+    stream_hdrs = {
+        "User-Agent": hdrs["User-Agent"],
+        "Referer": "https://www.tiktok.com/",
+    }
+
+    qualities: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    def _add(fid: str, label: str, ext: str, u: str, size_bytes: Any, kind: str = "combined") -> None:
+        u = (u or "").strip()
+        if not u.startswith("http") or u in seen:
+            return
+        seen.add(u)
+        s_url, dl_url, exp = _register_token(base_url, u, stream_hdrs, title, ext)
+        qualities.append({
+            "format_id": fid,
+            "label": label,
+            "ext": ext,
+            "size": _fmt_size(size_bytes),
+            "kind": kind,
+            "direct_url": u,
+            "stream_url": s_url,
+            "download_url": dl_url,
+            "expires_at": exp,
+            "expires_in": DL_EXPIRE_SECONDS,
+        })
+
+    _add("tt_hd", "HD No-Watermark", "mp4", str(d.get("hdplay") or ""), d.get("hd_size"))
+    _add("tt_sd", "Standard MP4", "mp4", str(d.get("play") or ""), d.get("size"))
+    _add("tt_wm", "Original MP4", "mp4", str(d.get("wmplay") or ""), d.get("wm_size"))
+    _add("tt_audio", "Audio Only", "mp3", str(d.get("music") or ""), 0, kind="audio")
+
+    if not qualities:
+        raise RuntimeError("No TikTok video URLs found")
+
+    return {
+        "title": title,
+        "site": "TikTok",
+        "duration": duration,
+        "thumbnail": thumb,
+        "storage_mb": 0,
+        "expires_in": DL_EXPIRE_SECONDS,
+        "qualities": qualities,
+    }
+
+
+def _extract_telegram_embed(url: str, base_url: str) -> dict[str, Any]:
+    """Extract direct MP4 from public Telegram post links (t.me/channel/id) via ?embed=1&single=1."""
+    clean = url.split("?")[0].rstrip("/")
+    embed_url = f"{clean}?embed=1&single=1"
+    hdrs = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Referer": "https://t.me/",
+    }
+    html = _http_get_text(embed_url, hdrs, timeout=20)
+    m_vid = re.search(r"""<video[^>]+src=["']([^"']+)["']""", html, re.IGNORECASE)
+    if not m_vid:
+        m_vid = re.search(r"""https?://cdn[^"'<>\s]+\.mp4[^"'<>\s]*""", html, re.IGNORECASE)
+    if not m_vid:
+        raise RuntimeError("No public video found in Telegram post (private channels or >20MB Telegram web embeds require direct bot link).")
+    vid_url = m_vid.group(1) if m_vid.lastindex else m_vid.group(0)
+    vid_url = vid_url.replace("&amp;", "&").strip()
+
+    m_title = re.search(r'class="tgme_widget_message_text[^"]*"[^>]*>(.*?)</div>', html, re.DOTALL | re.IGNORECASE)
+    title = re.sub(r"<[^>]+>", " ", m_title.group(1)).strip()[:100] if m_title else "Telegram Video"
+    if not title:
+        title = "Telegram Video"
+    s_url, dl_url, exp = _register_token(base_url, vid_url, hdrs, title, "mp4")
+    return {
+        "title": title,
+        "site": "Telegram",
+        "duration": 0,
+        "thumbnail": "",
+        "storage_mb": 0,
+        "expires_in": DL_EXPIRE_SECONDS,
+        "qualities": [{
+            "format_id": "tg_mp4",
+            "label": "Original MP4",
+            "ext": "mp4",
+            "size": "",
+            "kind": "combined",
+            "direct_url": vid_url,
+            "stream_url": s_url,
+            "download_url": dl_url,
+            "expires_at": exp,
+            "expires_in": DL_EXPIRE_SECONDS,
+        }],
+    }
+
+
+def _extract_terabox(url: str, base_url: str) -> dict[str, Any]:
+    """
+    Zero-storage TeraBox public share link extractor.
+    Supports terabox.com, 1024terabox.com, teraboxapp.com, teraboxlink.com, etc.
+    Optional Render env var TERABOX_COOKIE (e.g. 'ndus=...') enables direct dlink on restricted shares.
+    """
+    parsed = urlsplit(url)
+    qs = parse_qs(parsed.query)
+    surl = (qs.get("surl") or [""])[0].strip()
+    if not surl:
+        m = re.search(r"/s/1?([A-Za-z0-9_-]+)", parsed.path)
+        if m:
+            surl = m.group(1)
+    if not surl:
+        raise HTTPException(422, "Invalid TeraBox share link (missing /s/... code).")
+    short_key = surl[1:] if surl.startswith("1") and len(surl) > 15 else surl
+
+    tb_cookie = (os.environ.get("TERABOX_COOKIE") or "").strip()
+    hdrs = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Referer": "https://www.1024terabox.com/",
+        "Accept": "application/json, text/plain, */*",
+    }
+    if tb_cookie:
+        hdrs["Cookie"] = tb_cookie if "=" in tb_cookie else f"ndus={tb_cookie}"
+
+    info_data: dict[str, Any] = {}
+    for host in ("www.1024terabox.com", "www.terabox.com", "www.teraboxapp.com"):
+        for api_path in (
+            f"https://{host}/api/shorturlinfo?shorturl={quote(surl)}&root=1",
+            f"https://{host}/api/shorturlinfo?shorturl=1{quote(short_key)}&root=1",
+            f"https://{host}/share/list?shorturl={quote(short_key)}&root=1&page=1&num=20",
+        ):
+            try:
+                txt = _http_get_text(api_path, hdrs, timeout=18)
+                j = json.loads(txt)
+                if isinstance(j, dict) and isinstance(j.get("list"), list) and j["list"]:
+                    info_data = j
+                    break
+            except Exception:
+                continue
+        if info_data:
+            break
+
+    items = info_data.get("list") or []
+    qualities: list[dict[str, Any]] = []
+    title = "TeraBox Video"
+    thumb = ""
+    for idx, fobj in enumerate(items[:6]):
+        if not isinstance(fobj, dict):
+            continue
+        fname = str(fobj.get("server_filename") or f"TeraBox File {idx + 1}")
+        if idx == 0:
+            title = fname
+            thumbs = fobj.get("thumbs")
+            if isinstance(thumbs, dict):
+                thumb = str(thumbs.get("url3") or thumbs.get("url2") or thumbs.get("url1") or "")
+        dlink = str(fobj.get("dlink") or "").strip()
+        if not dlink.startswith("http"):
+            continue
+        ext = Path(fname).suffix.lstrip(".").lower() or "mp4"
+        s_url, dl_url, exp = _register_token(base_url, dlink, hdrs, Path(fname).stem or title, ext)
+        qualities.append({
+            "format_id": f"tb_{idx}",
+            "label": f"{Path(fname).stem[:24]} ({ext.upper()})" if len(items) > 1 else f"Original ({ext.upper()})",
+            "ext": ext,
+            "size": _fmt_size(fobj.get("size")),
+            "kind": "combined",
+            "direct_url": dlink,
+            "stream_url": s_url,
+            "download_url": dl_url,
+            "expires_at": exp,
+            "expires_in": DL_EXPIRE_SECONDS,
+        })
+
+    if not qualities:
+        raise HTTPException(
+            422,
+            "TeraBox requires a free 'TERABOX_COOKIE' (ndus=...) in Render Environment Variables to unlock direct download links.",
+        )
+
+    return {
+        "title": title,
+        "site": "TeraBox",
+        "duration": 0,
+        "thumbnail": thumb,
+        "storage_mb": 0,
+        "expires_in": DL_EXPIRE_SECONDS,
+        "qualities": qualities,
+    }
+
+
 class UrlRequest(BaseModel):
     url: str = Field(..., min_length=4, max_length=2000)
 
@@ -600,6 +835,21 @@ def dl_extract(body: UrlRequest, request: Request) -> dict[str, Any]:
                 }
             ],
         }
+
+    if _is_terabox_url(url):
+        return _extract_terabox(url, base)
+
+    if _is_tiktok_url(url):
+        try:
+            return _extract_tiktok_tikwm(url, base)
+        except Exception as tt_err:
+            logger.warning("TikWM extractor failed, falling back to yt-dlp: %s", tt_err)
+
+    if _is_telegram_url(url):
+        try:
+            return _extract_telegram_embed(url, base)
+        except Exception as tg_err:
+            logger.warning("Telegram embed extractor failed, falling back to yt-dlp: %s", tg_err)
 
     if _is_xhamster_url(url):
         try:
