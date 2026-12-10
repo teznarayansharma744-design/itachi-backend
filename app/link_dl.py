@@ -727,7 +727,10 @@ def _proxy_stream_url(
         final_url = str(resp.url or target_url)
         if is_m3u8_hint or "mpegurl" in ctype.lower() or final_url.split("?")[0].lower().endswith(".m3u8"):
             try:
-                raw_m3u8 = resp.content.decode("utf-8", errors="ignore")
+                # NOTE: curl_cffi with stream=True leaves resp.content empty unless read via iter_content()!
+                chunks = [c for c in resp.iter_content(chunk_size=65536) if c]
+                raw_bytes = b"".join(chunks) if chunks else (resp.content or b"")
+                raw_m3u8 = raw_bytes.decode("utf-8", errors="ignore")
             finally:
                 try:
                     resp.close()
