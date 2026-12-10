@@ -35,7 +35,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from . import config, yt_streams
+from . import config, cookies_vault, yt_streams
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/dl")
@@ -237,9 +237,15 @@ def _extract_info(url: str) -> dict[str, Any]:
                 "player_client": ["android_vr", "tv_embedded", "web"],
             }
         }
-        cookie_path = yt_streams._cookie_file() if hasattr(yt_streams, "_cookie_file") else None
+        cookie_path = cookies_vault.get_cookie_file("youtube") or (
+            yt_streams._cookie_file() if hasattr(yt_streams, "_cookie_file") else None
+        )
         if cookie_path:
             opts["cookiefile"] = cookie_path
+    else:
+        site_ck = cookies_vault.get_cookie_file_for_url(url)
+        if site_ck:
+            opts["cookiefile"] = site_ck
 
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(url, download=False)
@@ -449,6 +455,9 @@ def _extract_xhamster_fallback(url: str, base_url: str) -> dict[str, Any]:
             "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
         ),
     }
+    xh_ck = cookies_vault.get_cookie_header("xhamster")
+    if xh_ck:
+        xh_headers["Cookie"] = xh_ck
     html = _http_get_text(url, xh_headers)
 
     initials: dict[str, Any] = {}
@@ -703,7 +712,7 @@ def _extract_terabox(url: str, base_url: str) -> dict[str, Any]:
         raise HTTPException(422, "Invalid TeraBox share link (missing /s/... code).")
     short_key = surl[1:] if surl.startswith("1") and len(surl) > 15 else surl
 
-    tb_cookie = (os.environ.get("TERABOX_COOKIE") or "").strip()
+    tb_cookie = cookies_vault.get_cookie_header("terabox") or (os.environ.get("TERABOX_COOKIE") or "").strip()
     hdrs = {
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "

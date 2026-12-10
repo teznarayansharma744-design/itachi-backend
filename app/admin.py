@@ -543,3 +543,39 @@ def admin_streams_sync_push(
         return yt_streams.push_external_stream(body.video_id, body.payload)
     except ValueError as exc:
         raise HTTPException(400, str(exc))
+
+
+# ------------------------------------------------------------------ encrypted cookies vault
+
+class EncryptedCookiesBody(BaseModel):
+    site: str = Field(..., min_length=2, max_length=36)
+    encrypted_blob: str = Field(..., min_length=20)
+    passphrase: str = ""
+
+
+@router.get("/cookies")
+def admin_list_cookies(authorization: str | None = Header(None)):
+    require_admin(authorization)
+    from . import cookies_vault
+    return {"items": cookies_vault.list_cookies()}
+
+
+@router.post("/cookies")
+def admin_upload_cookies(body: EncryptedCookiesBody, authorization: str | None = Header(None)):
+    require_admin(authorization)
+    from . import cookies_vault
+    try:
+        return cookies_vault.save_encrypted_cookies(body.site, body.encrypted_blob, body.passphrase)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@router.delete("/cookies/{site}")
+def admin_delete_cookies(site: str, authorization: str | None = Header(None)):
+    require_admin(authorization)
+    from . import cookies_vault
+    try:
+        deleted = cookies_vault.delete_cookies(site)
+        return {"ok": True, "deleted": deleted}
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
