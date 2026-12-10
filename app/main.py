@@ -523,6 +523,59 @@ def catalog(authorization: str | None = Header(None)):
 
 # ---------- Play info ----------
 
+@app.get("/play/{lecture_id}/streams")
+def play_streams(lecture_id: int, refresh: bool = False, authorization: str | None = Header(None)):
+    """Extracts direct multi-quality stream URLs for a lecture (for Player 2 & reliable downloads).
+    Supports ?refresh=1 to bypass cache and mint fresh URLs right before expiry."""
+    with SessionLocal() as db:
+        lec = db.get(Lecture, lecture_id)
+        if not lec:
+            raise HTTPException(404, "Lecture not found.")
+        url = lec.video_url
+        msg_id = lec.video_msg_id
+        if not url and not msg_id:
+            raise HTTPException(404, "Nothing here.")
+        if not lec.free and premium_key(db, authorization) is None:
+            raise HTTPException(403, "Premium required.")
+        if not refresh:
+            row = db.get(LectureView, lecture_id)
+            if row:
+                row.count += 1
+            else:
+                db.add(LectureView(lecture_id=lecture_id, count=1))
+            db.commit()
+
+    if not url:
+        return {
+            "kind": "stream",
+            "url": "",
+            "expires_at": 0,
+            "expires_at_ms": 0,
+            "audio_url": "",
+            "download_url": "",
+            "streams": [],
+        }
+
+    vid = _youtube_id(url)
+    if not vid:
+        return {
+            "kind": "direct",
+            "url": url,
+            "expires_at": 0,
+            "expires_at_ms": 0,
+            "audio_url": "",
+            "download_url": url,
+            "streams": [],
+        }
+
+    from .yt_streams import get_youtube_streams
+
+    try:
+        return get_youtube_streams(url, vid, force_refresh=refresh)
+    except Exception as exc:
+        raise HTTPException(502, f"Stream extraction failed: {exc}")
+
+
 @app.get("/play/{lecture_id}/{kind}")
 def play(lecture_id: int, kind: str, authorization: str | None = Header(None)):
     """Tells the app where to get a video/PDF, after checking access.
