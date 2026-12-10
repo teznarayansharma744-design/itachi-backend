@@ -44,9 +44,54 @@ DL_EXPIRE_SECONDS = int(os.environ.get("DL_EXPIRE_SECONDS", "3600"))   # 1 hour
 DL_MAX_TOKENS = int(os.environ.get("DL_MAX_TOKENS", "300"))            # RAM-only cap
 
 
+_proxy_disabled_until: float = 0.0
+
+
 def _proxy_url() -> str:
-    """Optional HTTP/SOCKS proxy from Render env var DL_PROXY (never hardcoded in repo)."""
+    """Optional HTTP/SOCKS proxy from Render env var DL_PROXY (auto-bypassed if proxy returns 402/407/tunnel error)."""
+    if time.time() < _proxy_disabled_until:
+        return ""
     return (os.environ.get("DL_PROXY") or "").strip()
+
+
+def _is_proxy_error(exc: Exception) -> bool:
+    s = str(exc).lower()
+    return any(
+        k in s
+        for k in (
+            "connect tunnel failed",
+            "response 402",
+            "response 407",
+            "402 payment",
+            "407 proxy",
+            "proxy",
+            "curl: (7)",
+            "curl: (56)",
+        )
+    )
+
+
+def _mark_proxy_dead(exc: Exception) -> None:
+    global _proxy_disabled_until
+    _proxy_disabled_until = time.time() + 1800.0  # bypass dead/expired proxy for 30 min
+    logger.warning("DL_PROXY failed (%s) — auto-switching to direct connection for 30 min.", exc)
+
+
+def _cffi_request(method: str, url: str, **kwargs):
+    """Run curl_cffi request with DL_PROXY, automatically retrying direct (no proxy) on 402/407/tunnel failure."""
+    from curl_cffi import requests as cffi_req
+
+    proxy = _proxy_url()
+    fn = getattr(cffi_req, method)
+    if proxy:
+        try:
+            return fn(url, proxies={"http": proxy, "https": proxy}, **kwargs)
+        except Exception as exc:
+            if _is_proxy_error(exc):
+                _mark_proxy_dead(exc)
+                return fn(url, proxies=None, **kwargs)
+            raise
+    return fn(url, proxies=None, **kwargs)
 
 VIDEO_EXTS = {"mp4", "mkv", "webm", "mov", "m4v", "avi", "flv", "wmv", "ts", "m3u8", "3gp", "mpeg", "mpg"}
 AUDIO_EXTS = {"mp3", "m4a", "wav", "ogg", "flac", "aac", "opus", "wma"}
@@ -112,16 +157,13 @@ def _probe_direct_or_cloud_file(url: str, base_url: str, require_non_html: bool 
     cdisp = ""
     clen = 0
     final_url = target
-    proxy = _proxy_url()
     try:
-        from curl_cffi import requests as cffi_req
-        proxies = {"http": proxy, "https": proxy} if proxy else None
-        resp = cffi_req.head(target, headers=hdrs, proxies=proxies, impersonate="chrome", timeout=15, allow_redirects=True)
+        resp = _cffi_request("head", target, headers=hdrs, impersonate="chrome", timeout=15, allow_redirects=True)
         if resp.status_code in (403, 405) or not resp.headers.get("content-type"):
-            resp = cffi_req.get(
+            resp = _cffi_request(
+                "get",
                 target,
                 headers={**hdrs, "Range": "bytes=0-0"},
-                proxies=proxies,
                 impersonate="chrome",
                 timeout=15,
                 allow_redirects=True,
@@ -405,8 +447,18 @@ def _extract_info(url: str) -> dict[str, Any]:
         if site_ck:
             opts["cookiefile"] = site_ck
 
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(url, download=False)
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+    except Exception as exc:
+        if opts.get("proxy") and _is_proxy_error(exc):
+            _mark_proxy_dead(exc)
+            opts.pop("proxy", None)
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=False)
+        else:
+            raise
+    if True:
         if not isinstance(info, dict):
             raise HTTPException(422, "Could not extract media information from this link.")
         if info.get("_type") == "playlist" and info.get("entries"):
@@ -572,15 +624,13 @@ def _is_xhamster_url(url: str) -> bool:
 
 
 def _http_get_text(url: str, headers: dict[str, str], timeout: int = 22) -> str:
-    """Fetch HTML/M3U8 with Chrome TLS impersonation (curl_cffi) + optional DL_PROXY."""
+    """Fetch HTML/M3U8 with Chrome TLS impersonation (curl_cffi) + optional DL_PROXY (auto-direct fallback)."""
     proxy = _proxy_url()
     try:
-        from curl_cffi import requests as cffi_req
-        proxies = {"http": proxy, "https": proxy} if proxy else None
-        resp = cffi_req.get(
+        resp = _cffi_request(
+            "get",
             url,
             headers=headers,
-            proxies=proxies,
             impersonate="chrome",
             timeout=timeout,
             allow_redirects=True,
@@ -601,15 +651,13 @@ def _http_get_text(url: str, headers: dict[str, str], timeout: int = 22) -> str:
 
 
 def _http_get_text_with_url(url: str, headers: dict[str, str], timeout: int = 22) -> tuple[str, str]:
-    """Fetch text and return (body, final_url) using curl_cffi Chrome impersonation + optional DL_PROXY."""
+    """Fetch text and return (body, final_url) using curl_cffi Chrome impersonation + optional DL_PROXY (auto-direct fallback)."""
     proxy = _proxy_url()
     try:
-        from curl_cffi import requests as cffi_req
-        proxies = {"http": proxy, "https": proxy} if proxy else None
-        resp = cffi_req.get(
+        resp = _cffi_request(
+            "get",
             url,
             headers=headers,
-            proxies=proxies,
             impersonate="chrome",
             timeout=timeout,
             allow_redirects=True,
@@ -1317,13 +1365,10 @@ def _proxy_stream_url(
 
     # Prefer curl_cffi with Chrome TLS fingerprint (critical for TikTok, xHamster, Pinterest CDNs!)
     try:
-        from curl_cffi import requests as cffi_req
-
-        proxies = {"http": proxy, "https": proxy} if proxy else None
-        resp = cffi_req.get(
+        resp = _cffi_request(
+            "get",
             target_url,
             headers=req_headers,
-            proxies=proxies,
             impersonate="chrome",
             stream=True,
             timeout=30,
