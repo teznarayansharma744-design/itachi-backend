@@ -172,6 +172,16 @@ class Order(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 
+class LectureStreamCache(Base):
+    """Pre-extracted multi-quality YouTube streams shared across all users."""
+
+    __tablename__ = "lecture_stream_cache"
+    video_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    payload_json: Mapped[str] = mapped_column(Text, default="{}")
+    expires_at: Mapped[int] = mapped_column(BigInteger, default=0)
+    updated_at: Mapped[int] = mapped_column(BigInteger, default=0)
+
+
 def init_db() -> None:
     Base.metadata.create_all(engine)
     order_cols = {c["name"] for c in inspect(engine).get_columns("orders")}

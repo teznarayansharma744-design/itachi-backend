@@ -9,7 +9,7 @@ from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 
-from . import config, reset_bot, tg_client
+from . import config, reset_bot, tg_client, yt_streams
 from .admin import router as admin_router
 from .shop import router as shop_router, set_telegram_webhook
 from .db import Batch, Key, Lecture, LectureView, SessionLocal, Setting, Subject, Unit, init_db, utcnow
@@ -21,11 +21,13 @@ async def lifespan(app: FastAPI):
     if not config.SECRET_KEY:
         raise RuntimeError("Set SECRET_KEY in the environment.")
     init_db()
+    yt_streams.start_background_worker()
     set_telegram_webhook()  # best effort, only if the shop bot is configured
     reset_bot.set_webhook()  # same for the password-reset bot
     if config.SESSION_STRING:  # Telegram storage is optional now (links need no Telegram)
         await tg_client.start()
     yield
+    yt_streams.stop_background_worker()
     await tg_client.stop()
 
 

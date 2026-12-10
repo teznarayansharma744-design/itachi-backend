@@ -330,6 +330,8 @@ def add_lecture(body: LectureBody, authorization: str | None = Header(None)):
         )
         db.add(lec)
         db.commit()
+        from . import yt_streams
+        yt_streams.trigger_background_extract(video)
         return _lecture_dict(lec)
 
 
@@ -349,6 +351,8 @@ def edit_lecture(lecture_id: int, body: LectureBody, authorization: str | None =
         lec.free = body.free
         lec.thumb_url = _clean_link(body.thumb_url)
         db.commit()
+        from . import yt_streams
+        yt_streams.trigger_background_extract(video)
         return _lecture_dict(lec)
 
 
