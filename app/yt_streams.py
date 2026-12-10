@@ -698,7 +698,8 @@ def _worker_loop() -> None:
     logger.info("Stream pre-warmer started (%d cached videos loaded from DB).", loaded)
     while not _worker_stop.is_set():
         _worker_wake.clear()
-        _scan_and_prewarm_all()
+        if not _is_external_bot_active():
+            _scan_and_prewarm_all()
         sleep_for = _seconds_until_next_refresh()
         logger.info("Next automatic stream refresh scheduled in %.0fs (60s before earliest expiry).", sleep_for)
         _worker_wake.wait(timeout=sleep_for)
@@ -843,3 +844,131 @@ def get_streams_status() -> dict[str, Any]:
         "next_refresh_in_s": int(_seconds_until_next_refresh()),
         "worker_alive": bool(_worker_thread and _worker_thread.is_alive()),
     }
+
+
+# ---------- External Automatic Stream Sync Bot helpers ----------
+
+_external_bot_last_push: float = 0.0
+
+
+def _is_external_bot_active() -> bool:
+    """Pause Render's blocked datacenter pre-warmer for 12h when an external sync bot is pushing."""
+    return (time.time() - _external_bot_last_push) < (12 * 3600)
+
+
+def list_sync_targets() -> list[dict[str, Any]]:
+    """Return every unique YouTube lecture video in DB with its current cache & expiry state."""
+    from sqlalchemy import select
+    from .db import Lecture, LectureStreamCache, SessionLocal
+
+    now = int(time.time())
+    by_vid: dict[str, dict[str, Any]] = {}
+    with SessionLocal() as db:
+        lectures = db.scalars(select(Lecture).where(Lecture.video_url.is_not(None))).all()
+        for lec in lectures:
+            vid = youtube_id(lec.video_url)
+            if not vid:
+                continue
+            entry = by_vid.get(vid)
+            if entry is None:
+                entry = {
+                    "video_id": vid,
+                    "video_url": lec.video_url,
+                    "lecture_ids": [],
+                    "duration": int(lec.duration or 0),
+                    "cached": False,
+                    "expires_at": 0,
+                    "needs_refresh": True,
+                }
+                by_vid[vid] = entry
+            entry["lecture_ids"].append(lec.id)
+            if (lec.duration or 0) > entry["duration"]:
+                entry["duration"] = int(lec.duration or 0)
+
+        cached_rows = db.scalars(select(LectureStreamCache)).all()
+        for row in cached_rows:
+            entry = by_vid.get(row.video_id)
+            if not entry:
+                continue
+            try:
+                payload = json.loads(row.payload_json or "{}")
+                has_streams = bool(payload.get("streams"))
+            except Exception:
+                has_streams = False
+            exp = int(row.expires_at or 0)
+            entry["cached"] = has_streams and exp > now
+            entry["expires_at"] = exp
+            entry["needs_refresh"] = (not has_streams) or (exp <= now + PROACTIVE_REFRESH_BUFFER_SECONDS)
+
+    return list(by_vid.values())
+
+
+def prune_expired_streams() -> int:
+    """Delete all expired or empty stream cache rows from both RAM and PostgreSQL DB."""
+    from sqlalchemy import select
+    from .db import LectureStreamCache, SessionLocal
+
+    now = int(time.time())
+    removed = 0
+    with _cache_lock:
+        stale_keys = [
+            k for k, v in _stream_cache.items()
+            if not v.get("streams") or int(v.get("expires_at") or 0) <= now
+        ]
+        for k in stale_keys:
+            _stream_cache.pop(k, None)
+            removed += 1
+
+    db_removed = 0
+    try:
+        with SessionLocal() as db:
+            rows = db.scalars(select(LectureStreamCache)).all()
+            for row in rows:
+                bad = int(row.expires_at or 0) <= now
+                if not bad:
+                    try:
+                        p = json.loads(row.payload_json or "{}")
+                        if not p.get("streams"):
+                            bad = True
+                    except Exception:
+                        bad = True
+                if bad:
+                    db.delete(row)
+                    db_removed += 1
+            if db_removed:
+                db.commit()
+    except Exception as exc:
+        logger.warning("Failed to prune expired DB streams: %s", exc)
+
+    total = max(removed, db_removed)
+    if total:
+        logger.info("Pruned %d expired/empty cached stream entries (ram=%d, db=%d).", total, removed, db_removed)
+    return total
+
+
+def push_external_stream(video_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """Revoke old URLs and save freshly extracted multi-quality stream URLs from the external sync bot."""
+    global _external_bot_last_push
+    if not video_id or not isinstance(payload, dict) or not payload.get("streams"):
+        raise ValueError("Payload must include a non-empty 'streams' list.")
+
+    now = int(time.time())
+    exp = int(payload.get("expires_at") or 0)
+    if exp <= now:
+        exp = now + DEFAULT_EXPIRY_SECONDS
+        payload["expires_at"] = exp
+    payload["expires_at_ms"] = exp * 1000
+    payload["video_id"] = video_id
+    payload.setdefault("kind", "youtube_streams")
+
+    with _cache_lock:
+        _stream_cache[video_id] = payload
+    _save_to_db(video_id, payload)
+
+    dur = int(payload.get("duration") or 0)
+    if dur > 0:
+        _update_lecture_duration_in_db(video_id, dur)
+
+    _external_bot_last_push = time.time()
+    logger.info("Sync bot saved %d qualities for %s (expires_at=%d, dur=%ds).", len(payload["streams"]), video_id, exp, dur)
+    return {"ok": True, "video_id": video_id, "qualities": len(payload["streams"]), "expires_at": exp}

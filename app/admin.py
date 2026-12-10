@@ -492,3 +492,54 @@ def admin_console_exec(body: ConsoleExecBody, authorization: str | None = Header
     require_admin(authorization)
     from . import console
     return console.run_command(body.command)
+
+
+# ---------- External Automatic Stream Sync Bot endpoints ----------
+
+def _require_sync_auth(authorization: str | None, x_sync_secret: str | None) -> None:
+    import os
+    secret = (os.environ.get("STREAM_SYNC_SECRET") or config.ADMIN_PASSWORD or "").strip()
+    if x_sync_secret and secret and hmac.compare_digest(x_sync_secret.strip().encode(), secret.encode()):
+        return
+    require_admin(authorization)
+
+
+class StreamSyncPushBody(BaseModel):
+    video_id: str = Field(min_length=5, max_length=32)
+    payload: dict
+
+
+@router.get("/streams/sync/list")
+def admin_streams_sync_list(
+    authorization: str | None = Header(None),
+    x_sync_secret: str | None = Header(None),
+):
+    _require_sync_auth(authorization, x_sync_secret)
+    from . import yt_streams
+    items = yt_streams.list_sync_targets()
+    return {"count": len(items), "items": items}
+
+
+@router.post("/streams/sync/prune")
+def admin_streams_sync_prune(
+    authorization: str | None = Header(None),
+    x_sync_secret: str | None = Header(None),
+):
+    _require_sync_auth(authorization, x_sync_secret)
+    from . import yt_streams
+    deleted = yt_streams.prune_expired_streams()
+    return {"ok": True, "deleted": deleted}
+
+
+@router.post("/streams/sync/push")
+def admin_streams_sync_push(
+    body: StreamSyncPushBody,
+    authorization: str | None = Header(None),
+    x_sync_secret: str | None = Header(None),
+):
+    _require_sync_auth(authorization, x_sync_secret)
+    from . import yt_streams
+    try:
+        return yt_streams.push_external_stream(body.video_id, body.payload)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
