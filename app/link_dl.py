@@ -41,6 +41,11 @@ router = APIRouter(prefix="/dl")
 DL_EXPIRE_SECONDS = int(os.environ.get("DL_EXPIRE_SECONDS", "3600"))   # 1 hour
 DL_MAX_TOKENS = int(os.environ.get("DL_MAX_TOKENS", "300"))            # RAM-only cap
 
+
+def _proxy_url() -> str:
+    """Optional HTTP/SOCKS proxy from Render env var DL_PROXY (never hardcoded in repo)."""
+    return (os.environ.get("DL_PROXY") or "").strip()
+
 DIRECT_FILE_EXTS = {
     ".mp4", ".mkv", ".webm", ".mov", ".m4v", ".avi", ".mp3", ".m4a", ".wav", ".ogg", ".flac",
     ".apk", ".pdf", ".zip", ".rar", ".7z", ".txt", ".doc", ".docx", ".ppt", ".pptx", ".png", ".jpg", ".jpeg",
@@ -211,6 +216,10 @@ def _extract_info(url: str) -> dict[str, Any]:
         },
     }
 
+    proxy = _proxy_url()
+    if proxy:
+        opts["proxy"] = proxy
+
     # Apply YouTube cookies if configured on the server
     if "youtube.com" in url.lower() or "youtu.be" in url.lower():
         cookie_path = yt_streams._cookie_file() if hasattr(yt_streams, "_cookie_file") else None
@@ -361,6 +370,7 @@ def dl_health() -> dict[str, Any]:
         "mode": "zero-storage-extract",
         "active_tokens": active,
         "expire_seconds": DL_EXPIRE_SECONDS,
+        "proxy_enabled": bool(_proxy_url()),
     }
 
 
@@ -461,8 +471,15 @@ def dl_stream(
         req_headers["Range"] = range_header
 
     req = urllib.request.Request(target_url, headers=req_headers, method="GET")
+    proxy = _proxy_url()
     try:
-        upstream = urllib.request.urlopen(req, timeout=25)
+        if proxy:
+            opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler({"http": proxy, "https": proxy})
+            )
+            upstream = opener.open(req, timeout=25)
+        else:
+            upstream = urllib.request.urlopen(req, timeout=25)
     except urllib.error.HTTPError as e:
         raise HTTPException(502, f"Origin CDN returned HTTP {e.code}. Please re-extract the link.")
     except Exception as e:
