@@ -1,10 +1,10 @@
 """
 YouTube multi-quality direct stream extractor for Itachi Universe backend.
 
-Ported from the user's yt-dlp extraction method: extracts progressive (combined
-video+audio), DASH video-only (144p..4K), and best audio-only direct stream URLs
-along with their exact GoogleVideo `expire` timestamp, plus thread-safe caching
-and forced refresh for auto-revoking/renewing URLs before expiry.
+Extracts progressive (combined video+audio), DASH video-only (144p..4K), and
+best audio-only direct stream URLs along with their exact GoogleVideo `expire`
+timestamp, plus thread-safe caching, forced refresh, and multi-client fallback
+tuned for cloud/Render servers (avoids "Requested format is not available").
 """
 
 from __future__ import annotations
@@ -91,46 +91,90 @@ def extract_expire_timestamp(url: str) -> int | None:
     return None
 
 
+def _has_playable_video(info: dict[str, Any] | None) -> bool:
+    """Return True only if extracted metadata contains at least one real playable video stream."""
+    if not info:
+        return False
+    for fmt in info.get("formats") or []:
+        url = fmt.get("url")
+        if not url:
+            continue
+        protocol = fmt.get("protocol") or ""
+        if protocol not in ("https", "http", "m3u8_native", "m3u8"):
+            continue
+        vcodec = fmt.get("vcodec") or "none"
+        ext = (fmt.get("ext") or "").lower()
+        if vcodec != "none" and ext != "mhtml":
+            return True
+    return bool(info.get("url"))
+
+
 def _run_yt_dlp(youtube_url: str) -> dict[str, Any]:
     import yt_dlp
 
     cookie_path = _resolve_cookie_file()
 
-    def _build_opts(with_js: bool = True, android_fallback: bool = False) -> dict[str, Any]:
+    def _build_opts(
+        clients: list[str] | None = None,
+        use_cookies: bool = False,
+        with_js: bool = False,
+    ) -> dict[str, Any]:
         opts: dict[str, Any] = {
             "quiet": True,
             "no_warnings": True,
             "skip_download": True,
             "noplaylist": True,
             "extract_flat": False,
-            "format": "b/bv*+ba/bv*/ba",
+            # Never fail with "Requested format is not available" during format listing:
+            "ignore_no_formats_error": True,
+            "check_formats": False,
+            "socket_timeout": 20,
+            "retries": 2,
         }
         if with_js:
             opts["js_runtimes"] = {"node": {}, "deno": {}}
             opts["remote_components"] = ["ejs:github"]
-        if android_fallback:
-            opts["extractor_args"] = {"youtube": {"player_client": ["android", "web"]}}
-        if cookie_path:
+        if clients:
+            opts["extractor_args"] = {"youtube": {"player_client": clients}}
+        if use_cookies and cookie_path:
             opts["cookiefile"] = cookie_path
         return opts
 
+    attempts: list[tuple[str, list[str] | None, bool, bool]] = []
+    if cookie_path:
+        attempts.extend([
+            ("tv+web+mweb (cookies)", ["tv", "web", "mweb"], True, False),
+            ("tv_embedded+web (cookies+js)", ["tv_embedded", "web"], True, True),
+            ("default (cookies)", None, True, False),
+        ])
+    # Cloud-friendly clients that do not require JS challenges or PO tokens:
+    attempts.extend([
+        ("android_vr", ["android_vr"], False, False),
+        ("tv_embedded+android_vr", ["tv_embedded", "android_vr"], False, False),
+        ("ios", ["ios"], False, False),
+        ("mweb+web", ["mweb", "web"], False, False),
+        ("default (no cookies)", None, False, False),
+    ])
+
     last_err: Exception | None = None
-    attempts = (
-        (True, False),
-        (False, True),
-        (False, False),
-    )
-    for with_js, android_fb in attempts:
+    best_fallback: dict[str, Any] | None = None
+
+    for label, clients, use_cookies, with_js in attempts:
         try:
-            with yt_dlp.YoutubeDL(_build_opts(with_js=with_js, android_fallback=android_fb)) as ydl:
+            with yt_dlp.YoutubeDL(_build_opts(clients=clients, use_cookies=use_cookies, with_js=with_js)) as ydl:
                 info = ydl.extract_info(youtube_url, download=False)
-                if info and (info.get("formats") or info.get("url")):
+                if _has_playable_video(info):
                     return info
+                if info and (info.get("formats") or info.get("url")) and best_fallback is None:
+                    best_fallback = info
         except Exception as exc:
             last_err = exc
-            logger.warning("yt-dlp attempt (js=%s, android=%s) failed: %s", with_js, android_fb, exc)
+            logger.warning("yt-dlp attempt [%s] failed: %s", label, exc)
 
-    raise RuntimeError(f"Could not extract YouTube streams: {last_err}")
+    if best_fallback is not None:
+        return best_fallback
+
+    raise RuntimeError(f"Could not extract YouTube streams: {last_err or 'No playable formats found'}")
 
 
 def _extract_sync(youtube_url: str, video_id: str) -> dict[str, Any]:
@@ -155,6 +199,8 @@ def _extract_sync(youtube_url: str, video_id: str) -> dict[str, Any]:
         vcodec = fmt.get("vcodec") or "none"
         acodec = fmt.get("acodec") or "none"
         ext = (fmt.get("ext") or "").lower()
+        if ext == "mhtml":
+            continue
         height = int(fmt.get("height") or 0)
         fps = int(fmt.get("fps") or 0)
         tbr = float(fmt.get("tbr") or 0)
@@ -258,10 +304,15 @@ def _extract_sync(youtube_url: str, video_id: str) -> dict[str, Any]:
     # Pick best progressive/combined URL for one-tap offline downloads
     download_url = ""
     for h in sorted(combined_by_height.keys(), reverse=True):
-        download_url = combined_by_height[h][1]["url"]
-        break
-    if not download_url and streams:
-        download_url = streams[0]["url"]
+        candidate = combined_by_height[h][1]["url"]
+        if ".m3u8" not in candidate.lower():
+            download_url = candidate
+            break
+    if not download_url:
+        for s in streams:
+            if ".m3u8" not in s["url"].lower():
+                download_url = s["url"]
+                break
 
     # Earliest expire timestamp across all returned URLs
     now = int(time.time())
