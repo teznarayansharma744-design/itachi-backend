@@ -77,11 +77,11 @@ def _mark_proxy_dead(exc: Exception) -> None:
     logger.warning("DL_PROXY failed (%s) — auto-switching to direct connection for 30 min.", exc)
 
 
-def _cffi_request(method: str, url: str, **kwargs):
-    """Run curl_cffi request with DL_PROXY, automatically retrying direct (no proxy) on 402/407/tunnel failure."""
+def _cffi_request(method: str, url: str, use_proxy: bool = True, **kwargs):
+    """Run curl_cffi request with optional DL_PROXY, automatically retrying direct (no proxy) on 402/407/tunnel failure."""
     from curl_cffi import requests as cffi_req
 
-    proxy = _proxy_url()
+    proxy = _proxy_url() if use_proxy else ""
     fn = getattr(cffi_req, method)
     if proxy:
         try:
@@ -1363,17 +1363,34 @@ def _proxy_stream_url(
     base = _public_base(request)
     is_m3u8_hint = target_url.split("?")[0].lower().endswith(".m3u8")
 
-    # Prefer curl_cffi with Chrome TLS fingerprint (critical for TikTok, xHamster, Pinterest CDNs!)
+    # Prefer DIRECT CDN connection first (saves 99%+ of DL_PROXY bandwidth!);
+    # fall back to DL_PROXY ONLY if the origin CDN explicitly rejects direct IP with 403/451.
     try:
         resp = _cffi_request(
             "get",
             target_url,
+            use_proxy=False,
             headers=req_headers,
             impersonate="chrome",
             stream=True,
             timeout=30,
             allow_redirects=True,
         )
+        if resp.status_code in (403, 451) and proxy:
+            try:
+                resp.close()
+            except Exception:
+                pass
+            resp = _cffi_request(
+                "get",
+                target_url,
+                use_proxy=True,
+                headers=req_headers,
+                impersonate="chrome",
+                stream=True,
+                timeout=30,
+                allow_redirects=True,
+            )
         if resp.status_code >= 400:
             code = resp.status_code
             try:
