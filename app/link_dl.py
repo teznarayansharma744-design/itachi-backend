@@ -48,10 +48,168 @@ def _proxy_url() -> str:
     """Optional HTTP/SOCKS proxy from Render env var DL_PROXY (never hardcoded in repo)."""
     return (os.environ.get("DL_PROXY") or "").strip()
 
+VIDEO_EXTS = {"mp4", "mkv", "webm", "mov", "m4v", "avi", "flv", "wmv", "ts", "m3u8", "3gp", "mpeg", "mpg"}
+AUDIO_EXTS = {"mp3", "m4a", "wav", "ogg", "flac", "aac", "opus", "wma"}
+IMAGE_EXTS = {"jpg", "jpeg", "png", "webp", "gif", "bmp", "heic", "svg", "ico", "avif"}
+DOC_EXTS = {"pdf", "doc", "docx", "ppt", "pptx", "xls", "xlsx", "txt", "csv", "md", "epub", "rtf", "odt", "ods", "odp", "json", "xml"}
+ARCHIVE_EXTS = {"zip", "rar", "7z", "tar", "gz", "bz2", "xz", "apk", "xapk", "aab", "exe", "msi", "dmg", "iso", "deb", "rpm"}
+
 DIRECT_FILE_EXTS = {
-    ".mp4", ".mkv", ".webm", ".mov", ".m4v", ".avi", ".mp3", ".m4a", ".wav", ".ogg", ".flac",
-    ".apk", ".pdf", ".zip", ".rar", ".7z", ".txt", ".doc", ".docx", ".ppt", ".pptx", ".png", ".jpg", ".jpeg",
+    "." + e for e in (VIDEO_EXTS | AUDIO_EXTS | IMAGE_EXTS | DOC_EXTS | ARCHIVE_EXTS)
 }
+
+
+def _classify_media_type(ext: str = "", mime: str = "") -> str:
+    e = (ext or "").lstrip(".").lower()
+    m = (mime or "").split(";")[0].strip().lower()
+    if e in VIDEO_EXTS or m.startswith("video/") or m in ("application/vnd.apple.mpegurl", "application/x-mpegurl"):
+        return "video"
+    if e in AUDIO_EXTS or m.startswith("audio/"):
+        return "audio"
+    if e in IMAGE_EXTS or m.startswith("image/"):
+        return "image"
+    if e in DOC_EXTS or m in ("application/pdf", "text/plain", "text/csv", "application/msword") or "officedocument" in m:
+        return "document"
+    if e in ARCHIVE_EXTS or m in ("application/zip", "application/x-rar-compressed", "application/x-7z-compressed", "application/vnd.android.package-archive"):
+        return "archive"
+    return "file"
+
+
+def _rewrite_cloud_direct_url(url: str) -> str:
+    """Convert Google Drive / Dropbox share links into direct file download URLs when applicable."""
+    u = url.strip()
+    low = u.lower()
+    if "drive.google.com" in low:
+        m = re.search(r"/file/d/([A-Za-z0-9_-]{10,})", u) or re.search(r"[?&]id=([A-Za-z0-9_-]{10,})", u)
+        if m:
+            fid = m.group(1)
+            return f"https://drive.usercontent.google.com/download?id={fid}&export=download&confirm=t"
+    if "dropbox.com/" in low:
+        if "dl=0" in u:
+            return u.replace("dl=0", "dl=1")
+        if "dl=1" not in u:
+            return u + ("&dl=1" if "?" in u else "?dl=1")
+    return u
+
+
+def _probe_direct_or_cloud_file(url: str, base_url: str, require_non_html: bool = True) -> dict[str, Any] | None:
+    """Lightweight HEAD/Range probe for any direct file URL (PDF, APK, ZIP, Image, Audio, Video, Drive, etc.)."""
+    target = _rewrite_cloud_direct_url(url)
+    hdrs = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        ),
+    }
+    site_ck = cookies_vault.get_cookie_file_for_url(target)
+    if site_ck:
+        sk = cookies_vault.site_for_url(target)
+        ck_hdr = cookies_vault.get_cookie_header(sk)
+        if ck_hdr:
+            hdrs["Cookie"] = ck_hdr
+
+    ctype = ""
+    cdisp = ""
+    clen = 0
+    final_url = target
+    proxy = _proxy_url()
+    try:
+        from curl_cffi import requests as cffi_req
+        proxies = {"http": proxy, "https": proxy} if proxy else None
+        resp = cffi_req.head(target, headers=hdrs, proxies=proxies, impersonate="chrome", timeout=15, allow_redirects=True)
+        if resp.status_code in (403, 405) or not resp.headers.get("content-type"):
+            resp = cffi_req.get(
+                target,
+                headers={**hdrs, "Range": "bytes=0-0"},
+                proxies=proxies,
+                impersonate="chrome",
+                timeout=15,
+                allow_redirects=True,
+                stream=True,
+            )
+            try:
+                resp.close()
+            except Exception:
+                pass
+        if resp.status_code >= 400:
+            return None
+        ctype = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
+        cdisp = resp.headers.get("content-disposition") or ""
+        crange = resp.headers.get("content-range") or ""
+        if "/" in crange:
+            try:
+                clen = int(crange.rsplit("/", 1)[-1])
+            except ValueError:
+                clen = 0
+        if not clen:
+            try:
+                clen = int(resp.headers.get("content-length") or 0)
+            except ValueError:
+                clen = 0
+        final_url = str(resp.url or target)
+    except Exception:
+        if not _is_direct_file_url(target):
+            return None
+
+    if require_non_html and ctype in ("text/html", "application/xhtml+xml"):
+        return None
+
+    fname = ""
+    m_star = re.search(r"filename\*\s*=\s*(?:UTF-8''|utf-8'')?([^;\r\n]+)", cdisp)
+    if m_star:
+        fname = unquote(m_star.group(1).strip().strip('"'))
+    else:
+        m_fn = re.search(r'filename\s*=\s*"?([^";\r\n]+)"?', cdisp)
+        if m_fn:
+            fname = unquote(m_fn.group(1).strip())
+    if not fname:
+        fname = Path(unquote(urlsplit(final_url).path)).name or "download"
+
+    ext = Path(fname).suffix.lstrip(".").lower()
+    if not ext and ctype:
+        guessed = mimetypes.guess_extension(ctype) or ""
+        ext = guessed.lstrip(".").lower()
+        if ctype == "application/vnd.android.package-archive":
+            ext = "apk"
+    if not ext:
+        ext = "bin"
+
+    media_type = _classify_media_type(ext, ctype)
+    title = Path(fname).stem or "File"
+    stream_url, dl_url, exp = _register_token(base_url, final_url, hdrs, title, ext)
+    type_label = {
+        "video": "Video",
+        "audio": "Audio",
+        "image": "Image",
+        "document": "Document",
+        "archive": "Archive",
+        "file": "File",
+    }.get(media_type, "File")
+    return {
+        "title": title,
+        "site": urlsplit(url).hostname or "Direct Link",
+        "media_type": media_type,
+        "file_ext": ext,
+        "mime_type": ctype or (mimetypes.guess_type(f"a.{ext}")[0] or "application/octet-stream"),
+        "duration": 0,
+        "thumbnail": "",
+        "storage_mb": 0,
+        "expires_in": DL_EXPIRE_SECONDS,
+        "qualities": [
+            {
+                "format_id": "direct",
+                "label": f"Original {type_label} ({ext.upper()})",
+                "ext": ext,
+                "size": _fmt_size(clen),
+                "kind": "combined",
+                "direct_url": final_url,
+                "stream_url": stream_url,
+                "download_url": dl_url,
+                "expires_at": exp,
+                "expires_in": DL_EXPIRE_SECONDS,
+            }
+        ],
+    }
 
 _tokens_lock = threading.Lock()
 _tokens: dict[str, dict[str, Any]] = {}
@@ -973,9 +1131,14 @@ def _extract_terabox(url: str, base_url: str) -> dict[str, Any]:
         detail = f"TeraBox did not return downloadable links (errno={last_errno}" + (f": {last_msg}" if last_msg else "") + "). Check if the share link is valid or refresh TeraBox cookies."
         raise HTTPException(422, detail)
 
+    first_ext = str(qualities[0].get("ext") or "mp4").lower()
+    tb_media_type = _classify_media_type(first_ext, "")
     return {
         "title": title,
         "site": "TeraBox",
+        "media_type": tb_media_type,
+        "file_ext": first_ext,
+        "mime_type": mimetypes.guess_type(f"a.{first_ext}")[0] or "application/octet-stream",
         "duration": 0,
         "thumbnail": thumb,
         "storage_mb": 0,
@@ -1009,53 +1172,45 @@ def dl_extract(body: UrlRequest, request: Request) -> dict[str, Any]:
     url = _validate_url(body.url)
     base = _public_base(request)
 
-    # Direct file URL (e.g. .mp4 / .mkv / .mp3 / .pdf link)
-    if _is_direct_file_url(url):
-        fname = Path(unquote(urlsplit(url).path)).name or "media.mp4"
-        ext = Path(fname).suffix.lstrip(".").lower() or "mp4"
-        title = Path(fname).stem or "Direct Media"
-        stream_url, dl_url, exp = _register_token(base, url, {}, title, ext)
-        return {
-            "title": title,
-            "site": urlsplit(url).hostname or "Direct Link",
-            "duration": 0,
-            "thumbnail": "",
-            "storage_mb": 0,
-            "expires_in": DL_EXPIRE_SECONDS,
-            "qualities": [
-                {
-                    "format_id": "direct",
-                    "label": f"Original ({ext.upper()})",
-                    "ext": ext,
-                    "size": "",
-                    "kind": "combined",
-                    "direct_url": url,
-                    "stream_url": stream_url,
-                    "download_url": dl_url,
-                    "expires_at": exp,
-                    "expires_in": DL_EXPIRE_SECONDS,
-                }
-            ],
-        }
+    def _ensure_media_meta(payload: dict[str, Any]) -> dict[str, Any]:
+        if not payload.get("media_type"):
+            qs_list = payload.get("qualities") or []
+            first_q = qs_list[0] if qs_list else {}
+            fext = str(first_q.get("ext") or "mp4").lower()
+            if qs_list and all(q.get("kind") == "audio" or str(q.get("ext") or "").lower() in AUDIO_EXTS for q in qs_list):
+                mtype = "audio"
+            else:
+                mtype = _classify_media_type(fext, "")
+            payload["media_type"] = mtype
+            payload.setdefault("file_ext", fext)
+            payload.setdefault("mime_type", mimetypes.guess_type(f"a.{fext}")[0] or "application/octet-stream")
+        return payload
+
+    # Direct file URL or Google Drive / Dropbox file link
+    low_u = url.lower()
+    if _is_direct_file_url(url) or ("drive.google.com" in low_u and ("/file/d/" in low_u or "id=" in low_u)) or "dropbox.com/" in low_u:
+        probed = _probe_direct_or_cloud_file(url, base, require_non_html=not _is_direct_file_url(url))
+        if probed:
+            return _ensure_media_meta(probed)
 
     if _is_terabox_url(url):
-        return _extract_terabox(url, base)
+        return _ensure_media_meta(_extract_terabox(url, base))
 
     if _is_tiktok_url(url):
         try:
-            return _extract_tiktok_tikwm(url, base)
+            return _ensure_media_meta(_extract_tiktok_tikwm(url, base))
         except Exception as tt_err:
             logger.warning("TikWM extractor failed, falling back to yt-dlp: %s", tt_err)
 
     if _is_telegram_url(url):
         try:
-            return _extract_telegram_embed(url, base)
+            return _ensure_media_meta(_extract_telegram_embed(url, base))
         except Exception as tg_err:
             logger.warning("Telegram embed extractor failed, falling back to yt-dlp: %s", tg_err)
 
     if _is_xhamster_url(url):
         try:
-            return _extract_xhamster_fallback(url, base)
+            return _ensure_media_meta(_extract_xhamster_fallback(url, base))
         except HTTPException:
             pass
         except Exception as xh_err:
@@ -1068,16 +1223,20 @@ def dl_extract(body: UrlRequest, request: Request) -> dict[str, Any]:
     except Exception as e:
         if _is_xhamster_url(url):
             try:
-                return _extract_xhamster_fallback(url, base)
+                return _ensure_media_meta(_extract_xhamster_fallback(url, base))
             except Exception as xh_err:
                 raise HTTPException(422, f"xHamster extract failed: {str(xh_err)[:180]}")
+        # Fallback: maybe the URL is a direct downloadable file (PDF/ZIP/APK/Image/Audio/Doc without file extension)
+        probed = _probe_direct_or_cloud_file(url, base, require_non_html=True)
+        if probed:
+            return _ensure_media_meta(probed)
         msg = str(e)
         if "Sign in to confirm" in msg or "bot" in msg.lower():
             raise HTTPException(
                 422,
-                "Site blocked server IP (bot check). For YouTube, use Extract Stream URL on your phone.",
+                "Site blocked server IP (bot check). For YouTube, try again or upload site cookies.",
             )
-        raise HTTPException(422, f"Could not extract stream URL: {msg[:180]}")
+        raise HTTPException(422, f"Could not extract media or file from link: {msg[:180]}")
 
     title = str(info.get("title") or "Video").strip()
     site = str(info.get("extractor_key") or info.get("extractor") or urlsplit(url).hostname or "Web")
@@ -1086,9 +1245,12 @@ def dl_extract(body: UrlRequest, request: Request) -> dict[str, Any]:
     qualities = _build_qualities(info, base, title)
 
     if not qualities:
-        raise HTTPException(422, "No playable stream URL found for this link.")
+        probed = _probe_direct_or_cloud_file(url, base, require_non_html=True)
+        if probed:
+            return _ensure_media_meta(probed)
+        raise HTTPException(422, "No playable stream or downloadable file found for this link.")
 
-    return {
+    return _ensure_media_meta({
         "title": title,
         "site": site,
         "duration": duration,
@@ -1096,7 +1258,7 @@ def dl_extract(body: UrlRequest, request: Request) -> dict[str, Any]:
         "storage_mb": 0,
         "expires_in": DL_EXPIRE_SECONDS,
         "qualities": qualities,
-    }
+    })
 
 
 def _b64u_encode(s: str) -> str:
