@@ -456,3 +456,39 @@ def delete_item(kind: str, item_id: int, authorization: str | None = Header(None
         db.delete(row)  # everything inside it goes too
         db.commit()
     return {"ok": True}
+
+
+# ---------- Stream cache management & Live Admin Console ----------
+
+@router.post("/streams/clear")
+def admin_clear_streams(authorization: str | None = Header(None)):
+    require_admin(authorization)
+    from . import yt_streams
+    cleared = yt_streams.clear_all_streams()
+    return {"ok": True, "cleared": cleared}
+
+
+@router.post("/streams/refresh")
+def admin_refresh_streams(authorization: str | None = Header(None)):
+    require_admin(authorization)
+    from . import yt_streams
+    yt_streams.refresh_all_streams()
+    return {"ok": True}
+
+
+@router.get("/console/logs")
+def admin_console_logs(lines: int = 120, authorization: str | None = Header(None)):
+    require_admin(authorization)
+    from . import console
+    return {"lines": console.get_logs(lines)}
+
+
+class ConsoleExecBody(BaseModel):
+    command: str = Field(min_length=1, max_length=500)
+
+
+@router.post("/console/exec")
+def admin_console_exec(body: ConsoleExecBody, authorization: str | None = Header(None)):
+    require_admin(authorization)
+    from . import console
+    return console.run_command(body.command)

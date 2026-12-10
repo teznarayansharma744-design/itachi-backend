@@ -9,7 +9,9 @@ from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 
-from . import config, reset_bot, tg_client, yt_streams
+from . import config, console, reset_bot, tg_client, yt_streams
+
+console.install_log_handler()
 from .admin import router as admin_router
 from .shop import router as shop_router, set_telegram_webhook
 from .db import Batch, Key, Lecture, LectureView, SessionLocal, Setting, Subject, Unit, init_db, utcnow
@@ -212,6 +214,33 @@ def _clean_email(v: str | None) -> str | None:
     if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", e) or len(e) > 200:
         raise HTTPException(400, "Enter a valid email address.")
     return e
+
+
+class ContactUpdateBody(BaseModel):
+    current: str = ""
+    phone: str = ""
+    email: str = ""
+
+
+@app.post("/account/contact")
+def update_contact(body: ContactUpdateBody, authorization: str | None = Header(None)):
+    """Change phone number and/or email separately (requires current password if set)."""
+    phone = _clean_phone(body.phone) if body.phone.strip() else ""
+    email = _clean_email(body.email) if body.email.strip() else ""
+    if not phone and not email:
+        raise HTTPException(400, "Enter a valid phone number or email.")
+    with SessionLocal() as db:
+        key = premium_key(db, authorization)
+        if not key:
+            raise HTTPException(401, "Not premium.")
+        if key.password_hash and not _check_password(body.current or "", key.password_hash):
+            raise HTTPException(403, "Your current password is wrong.")
+        if phone:
+            key.phone = phone
+        if email:
+            key.email = email
+        db.commit()
+    return {"ok": True, "phone": key.phone or "", "email": key.email or ""}
 
 
 @app.post("/password")

@@ -177,6 +177,7 @@ def _run_yt_dlp(youtube_url: str) -> dict[str, Any]:
         clients: list[str] | None = None,
         use_cookies: bool = False,
         with_js: bool = True,
+        skip_webpage: bool = False,
     ) -> dict[str, Any]:
         opts: dict[str, Any] = {
             "quiet": True,
@@ -184,7 +185,6 @@ def _run_yt_dlp(youtube_url: str) -> dict[str, Any]:
             "skip_download": True,
             "noplaylist": True,
             "extract_flat": False,
-            # Never fail with "Requested format is not available" during format listing:
             "ignore_no_formats_error": True,
             "check_formats": False,
             "socket_timeout": 20,
@@ -193,32 +193,41 @@ def _run_yt_dlp(youtube_url: str) -> dict[str, Any]:
         if with_js:
             opts["js_runtimes"] = js_runtimes
             opts["remote_components"] = ["ejs:github"]
+        yt_args: dict[str, Any] = {}
         if clients:
-            opts["extractor_args"] = {"youtube": {"player_client": clients}}
+            yt_args["player_client"] = clients
+        if skip_webpage:
+            yt_args["player_skip"] = ["webpage", "configs"]
+        if yt_args:
+            opts["extractor_args"] = {"youtube": yt_args}
         if use_cookies and cookie_path:
             opts["cookiefile"] = cookie_path
         return opts
 
-    attempts: list[tuple[str, list[str] | None, bool, bool]] = []
+    # Avoid `mweb` (triggers new_player_ytcfg crash on consent walls).
+    # Use player_skip=['webpage','configs'] on mobile/TV API clients to bypass Render datacenter webpage blocks.
+    attempts: list[tuple[str, list[str] | None, bool, bool, bool]] = []
     if cookie_path:
         attempts.extend([
-            ("default (cookies+deno)", None, True, True),
-            ("web+mweb (cookies+deno)", ["web", "mweb"], True, True),
+            ("tv+web (cookies+deno)", ["tv", "web"], True, True, False),
+            ("default (cookies+deno)", None, True, True, False),
         ])
     attempts.extend([
-        ("default (deno)", None, False, True),
-        ("web+mweb (deno)", ["web", "mweb"], False, True),
-        ("ios+mweb (no cookies)", ["ios", "mweb"], False, True),
+        ("ios (api-only)", ["ios"], False, False, True),
+        ("android (api-only)", ["android"], False, False, True),
+        ("tv (api-only+deno)", ["tv"], False, True, True),
+        ("default (deno)", None, False, True, False),
     ])
 
     last_err: Exception | None = None
     best_fallback: dict[str, Any] | None = None
 
-    for label, clients, use_cookies, with_js in attempts:
+    for label, clients, use_cookies, with_js, skip_wp in attempts:
         try:
-            with yt_dlp.YoutubeDL(_build_opts(clients=clients, use_cookies=use_cookies, with_js=with_js)) as ydl:
+            with yt_dlp.YoutubeDL(_build_opts(clients=clients, use_cookies=use_cookies, with_js=with_js, skip_webpage=skip_wp)) as ydl:
                 info = ydl.extract_info(youtube_url, download=False)
                 if _has_playable_video(info):
+                    logger.info("yt-dlp succeeded via [%s]", label)
                     return info
                 if info and (info.get("formats") or info.get("url")) and best_fallback is None:
                     best_fallback = info
@@ -226,10 +235,106 @@ def _run_yt_dlp(youtube_url: str) -> dict[str, Any]:
             last_err = exc
             logger.warning("yt-dlp attempt [%s] failed: %s", label, exc)
 
+    # Final fallback: Direct YouTube InnerTube player API (no webpage scraping)
+    vid = youtube_id(youtube_url)
+    if vid:
+        it_info = _extract_via_innertube(vid)
+        if _has_playable_video(it_info):
+            logger.info("Direct InnerTube API fallback succeeded for %s", vid)
+            return it_info
+
     if best_fallback is not None:
         return best_fallback
 
     raise RuntimeError(f"Could not extract YouTube streams: {last_err or 'No playable formats found'}")
+
+
+def _extract_via_innertube(video_id: str) -> dict[str, Any] | None:
+    """Direct YouTube InnerTube /youtubei/v1/player fallback when yt-dlp webpage extraction is blocked."""
+    import urllib.request
+
+    clients = [
+        (
+            "ANDROID",
+            {"clientName": "ANDROID", "clientVersion": "19.29.37", "androidSdkVersion": 34, "hl": "en", "gl": "IN"},
+            "com.google.android.youtube/19.29.37 (Linux; U; Android 14) gzip",
+        ),
+        (
+            "IOS",
+            {"clientName": "IOS", "clientVersion": "19.29.1", "deviceModel": "iPhone16,2", "hl": "en", "gl": "IN"},
+            "com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X)",
+        ),
+        (
+            "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
+            {"clientName": "TVHTML5_SIMPLY_EMBEDDED_PLAYER", "clientVersion": "2.0", "hl": "en", "gl": "IN"},
+            "Mozilla/5.0 (SMART-TV; Linux; Tizen 6.0) AppleWebKit/537.36",
+        ),
+    ]
+    for name, ctx, ua in clients:
+        try:
+            payload = {
+                "videoId": video_id,
+                "contentCheckOk": True,
+                "racyCheckOk": True,
+                "context": {"client": ctx},
+            }
+            if name == "TVHTML5_SIMPLY_EMBEDDED_PLAYER":
+                payload["context"]["thirdParty"] = {"embedUrl": "https://www.youtube.com/"}
+            req = urllib.request.Request(
+                "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json", "User-Agent": ua},
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                data = json.loads(resp.read().decode("utf-8", "ignore"))
+            sd = data.get("streamingData") or {}
+            raw_fmts = (sd.get("formats") or []) + (sd.get("adaptiveFormats") or [])
+            fmts = []
+            for f in raw_fmts:
+                u = f.get("url")
+                if not u:
+                    continue
+                mime = (f.get("mimeType") or "").lower()
+                is_vid = mime.startswith("video/")
+                is_aud = mime.startswith("audio/")
+                ext = "mp4" if "mp4" in mime else ("webm" if "webm" in mime else ("m4a" if is_aud else "mp4"))
+                has_both = is_vid and ("mp4a" in mime or "opus" in mime or f.get("audioQuality"))
+                vcodec = "avc1" if ("avc" in mime or is_vid) else "none"
+                acodec = "mp4a" if (is_aud or has_both) else "none"
+                fmts.append({
+                    "url": u,
+                    "protocol": "https",
+                    "vcodec": vcodec,
+                    "acodec": acodec,
+                    "ext": ext,
+                    "height": int(f.get("height") or 0),
+                    "fps": int(f.get("fps") or 0),
+                    "tbr": float(f.get("bitrate") or 0) / 1000.0,
+                    "abr": float(f.get("bitrate") or 0) / 1000.0 if is_aud else 0.0,
+                    "filesize": int(f.get("contentLength") or 0),
+                })
+            if not fmts and sd.get("hlsManifestUrl"):
+                fmts.append({
+                    "url": sd["hlsManifestUrl"],
+                    "protocol": "m3u8_native",
+                    "vcodec": "avc1",
+                    "acodec": "mp4a",
+                    "ext": "mp4",
+                    "height": 720,
+                    "fps": 30,
+                    "tbr": 1500,
+                })
+            if fmts:
+                vd = data.get("videoDetails") or {}
+                return {
+                    "title": vd.get("title") or "YouTube Video",
+                    "duration": int(vd.get("lengthSeconds") or 0),
+                    "thumbnail": f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg",
+                    "formats": fmts,
+                }
+        except Exception as exc:
+            logger.warning("InnerTube fallback [%s] failed for %s: %s", name, video_id, exc)
+    return None
 
 
 def _extract_sync(youtube_url: str, video_id: str) -> dict[str, Any]:
@@ -615,3 +720,42 @@ def stop_background_worker() -> None:
     """Gracefully stop the background pre-warmer thread."""
     _worker_stop.set()
     _worker_wake.set()
+
+
+# ---------- Admin management helpers ----------
+
+def clear_all_streams() -> int:
+    """Remove ALL cached stream URLs from both RAM and database."""
+    with _cache_lock:
+        ram_count = len(_stream_cache)
+        _stream_cache.clear()
+    db_count = 0
+    try:
+        from sqlalchemy import delete
+        from .db import LectureStreamCache, SessionLocal
+
+        with SessionLocal() as db:
+            res = db.execute(delete(LectureStreamCache))
+            db_count = int(res.rowcount or 0)
+            db.commit()
+    except Exception as exc:
+        logger.warning("Failed to clear DB stream cache: %s", exc)
+    logger.info("Admin cleared all cached stream URLs (ram=%d, db=%d).", ram_count, db_count)
+    return max(ram_count, db_count)
+
+
+def refresh_all_streams() -> None:
+    """Clear current cache and wake background worker to re-extract all YouTube lectures immediately."""
+    clear_all_streams()
+    _worker_wake.set()
+
+
+def get_streams_status() -> dict[str, Any]:
+    with _cache_lock:
+        count = len(_stream_cache)
+    return {
+        "cached_ram": count,
+        "cookies_loaded": bool(_resolve_cookie_file()),
+        "next_refresh_in_s": int(_seconds_until_next_refresh()),
+        "worker_alive": bool(_worker_thread and _worker_thread.is_alive()),
+    }
