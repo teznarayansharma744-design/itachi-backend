@@ -246,30 +246,39 @@ def _extract_info(url: str) -> dict[str, Any]:
 
 
 def _build_qualities(info: dict[str, Any], base_url: str, title: str) -> list[dict[str, Any]]:
-    """Build clean quality list with original direct_url + 1-hour signed stream_url."""
+    """
+    Build clean quality list with original direct_url + 1-hour signed stream_url.
+    - Strictly prefers direct progressive HTTP/HTTPS MP4 over HLS (.m3u8) (fixes Pinterest!).
+    - Prefers H.264 (avc1) over HEVC/ByteVC1 at the same resolution (fixes TikTok playback!).
+    - Marks true HLS formats with ext='m3u8' and kind='hls' so Android downloads segments cleanly.
+    """
     formats = info.get("formats") or []
     top_headers = info.get("http_headers") or {}
-    combined_by_h: dict[int, dict[str, Any]] = {}
+    direct_by_h: dict[int, dict[str, Any]] = {}
+    hls_by_h: dict[int, dict[str, Any]] = {}
     video_by_h: dict[int, dict[str, Any]] = {}
     best_audio: dict[str, Any] | None = None
 
     for f in formats:
         if not isinstance(f, dict):
             continue
-        f_url = f.get("url") or ""
+        f_url = str(f.get("url") or "")
         if not f_url or not f_url.startswith("http"):
             continue
         proto = str(f.get("protocol") or "").lower()
-        if proto.startswith("m3u8") or "dash" in proto:
-            # Keep m3u8 only if nothing else exists later
-            pass
-        vcodec = str(f.get("vcodec") or "none")
-        acodec = str(f.get("acodec") or "none")
+        is_hls = proto.startswith("m3u8") or ".m3u8" in f_url.split("?")[0].lower()
+        is_dash = "dash" in proto or ".mpd" in f_url.split("?")[0].lower()
+        if is_dash:
+            continue
+
+        vcodec = str(f.get("vcodec") or "").lower()
+        acodec = str(f.get("acodec") or "").lower()
         height = int(f.get("height") or 0)
-        ext = str(f.get("ext") or "mp4")
+        ext = "m3u8" if is_hls else str(f.get("ext") or "mp4").lower()
         size = f.get("filesize") or f.get("filesize_approx") or 0
-        tbr = float(f.get("tbr") or f.get("abr") or 0)
+        tbr = float(f.get("tbr") or f.get("vbr") or f.get("abr") or 0)
         f_headers = f.get("http_headers") or top_headers
+        is_h264 = ("avc" in vcodec) or ("h264" in vcodec) or (vcodec in ("", "unknown"))
 
         entry = {
             "format_id": str(f.get("format_id") or ""),
@@ -280,24 +289,33 @@ def _build_qualities(info: dict[str, Any], base_url: str, title: str) -> list[di
             "tbr": tbr,
             "direct_url": f_url,
             "headers": f_headers,
-            "proto": proto,
+            "is_hls": is_hls,
+            "is_h264": is_h264,
         }
 
-        if vcodec != "none" and acodec != "none":
-            # Prefer non-HLS direct mp4 over m3u8 at same height
-            cur = combined_by_h.get(height)
+        has_video = vcodec not in ("none",)
+        has_audio = acodec not in ("none",)
+
+        # Pinterest / TikTok progressive MP4s sometimes omit acodec metadata even though they are muxed MP4s
+        is_direct_mp4 = (not is_hls) and (ext == "mp4") and (proto in ("http", "https", ""))
+        if not is_hls and ((has_video and has_audio) or (is_direct_mp4 and has_video and acodec == "")):
+            cur = direct_by_h.get(height)
             is_better = cur is None or (
-                (cur["proto"].startswith("m3u8") and not proto.startswith("m3u8"))
-                or (cur["ext"] != "mp4" and ext == "mp4")
-                or (cur["ext"] == ext and tbr > cur["tbr"])
+                (cur["ext"] != "mp4" and ext == "mp4")
+                or (cur["ext"] == ext and not cur["is_h264"] and is_h264)
+                or (cur["ext"] == ext and cur["is_h264"] == is_h264 and tbr > cur["tbr"])
             )
             if is_better:
-                combined_by_h[height] = entry
-        elif vcodec != "none" and height > 0:
+                direct_by_h[height] = entry
+        elif is_hls and has_video:
+            cur = hls_by_h.get(height)
+            if cur is None or tbr > cur["tbr"]:
+                hls_by_h[height] = entry
+        elif (not is_hls) and has_video and height > 0:
             cur = video_by_h.get(height)
             if cur is None or (cur["ext"] != "mp4" and ext == "mp4") or (cur["ext"] == ext and tbr > cur["tbr"]):
                 video_by_h[height] = entry
-        elif acodec != "none":
+        elif (not is_hls) and has_audio:
             if best_audio is None or tbr > best_audio["tbr"]:
                 best_audio = entry
 
@@ -323,32 +341,43 @@ def _build_qualities(info: dict[str, Any], base_url: str, title: str) -> list[di
             "expires_in": DL_EXPIRE_SECONDS,
         })
 
-    # 1. Combined video+audio formats (best for direct play & download)
-    for h in sorted(combined_by_h.keys(), reverse=True):
-        item = combined_by_h[h]
-        label = f"{h}p" if h > 0 else "Best Video"
+    # 1. Direct progressive MP4/WEBM (highest priority — plays & downloads cleanly everywhere!)
+    for h in sorted(direct_by_h.keys(), reverse=True):
+        item = direct_by_h[h]
+        label = f"{h}p" if h > 0 else "Best MP4"
         _add(item, label, "combined")
 
-    # 2. High-res video streams not already in combined
+    # 2. Direct video-only MP4 (e.g. Pinterest progressive MP4 when yt-dlp flags acodec=none)
     for h in sorted(video_by_h.keys(), reverse=True):
-        if h in combined_by_h or h < 360:
+        if h in direct_by_h or h < 360:
             continue
         item = video_by_h[h]
-        _add(item, f"{h}p (Video)", "video")
+        _add(item, f"{h}p (MP4)", "video")
         if len(qualities) >= 6:
             break
 
-    # 3. Fallback to top-level info["url"] if formats list yielded nothing
+    # 3. HLS (.m3u8) fallback ONLY for resolutions without direct MP4 (or if no direct MP4 existed)
+    for h in sorted(hls_by_h.keys(), reverse=True):
+        if h in direct_by_h or h in video_by_h:
+            continue
+        item = hls_by_h[h]
+        label = f"{h}p (HLS)" if h > 0 else "Auto (HLS)"
+        _add(item, label, "hls")
+        if len(qualities) >= 6:
+            break
+
+    # 4. Fallback to top-level info["url"] if formats list yielded nothing
     if not qualities and info.get("url") and str(info["url"]).startswith("http"):
-        ext = str(info.get("ext") or "mp4")
         u = str(info["url"])
+        is_hls = ".m3u8" in u.split("?")[0].lower()
+        ext = "m3u8" if is_hls else str(info.get("ext") or "mp4")
         stream_url, dl_url, exp = _register_token(base_url, u, top_headers, title, ext)
         qualities.append({
             "format_id": str(info.get("format_id") or "best"),
             "label": f"{info.get('height')}p" if info.get("height") else "Best Quality",
             "ext": ext,
             "size": _fmt_size(info.get("filesize") or info.get("filesize_approx")),
-            "kind": "combined",
+            "kind": "hls" if is_hls else "combined",
             "direct_url": u,
             "stream_url": stream_url,
             "download_url": dl_url,
@@ -356,14 +385,11 @@ def _build_qualities(info: dict[str, Any], base_url: str, title: str) -> list[di
             "expires_in": DL_EXPIRE_SECONDS,
         })
 
-    # 4. Audio-only option
+    # 5. Audio-only option
     if best_audio:
         _add(best_audio, "Audio Only", "audio")
 
     return qualities
-
-
-
 
 _XH_HOST_RE = re.compile(r"(^|\.)xhamster\d*\.(com|desi|one|tv|xxx|live|porn|sex)$", re.IGNORECASE)
 _XH_M3U8_RE = re.compile(r'https://[^"\'<>\s]*?_TPL_\.(?:h264|av1)\.mp4\.m3u8[^"\'<>\s]*')
@@ -629,10 +655,11 @@ def dl_stream(
 ) -> StreamingResponse:
     """
     Zero-storage live stream pass-through from the original CDN URL.
+    - Uses curl_cffi Chrome TLS impersonation + DL_PROXY (fixes TikTok / Cloudflare 403!).
     - Never writes a single byte to Render disk.
     - Enforces 1-hour expiry via HMAC signature.
     - Forwards HTTP Range header (206 Partial Content) for smooth seeking in ExoPlayer.
-    - Automatically passes origin Referer / User-Agent headers (needed for TikTok, IG, etc.).
+    - Resolves relative URLs inside .m3u8 HLS playlists automatically.
     """
     _verify_sig(token, exp, sig)
     with _tokens_lock:
@@ -645,9 +672,93 @@ def dl_stream(
     range_header = request.headers.get("range")
     if range_header:
         req_headers["Range"] = range_header
-
-    req = urllib.request.Request(target_url, headers=req_headers, method="GET")
     proxy = _proxy_url()
+    is_m3u8_hint = entry.get("ext") == "m3u8" or target_url.split("?")[0].lower().endswith(".m3u8")
+
+    # Prefer curl_cffi with Chrome TLS fingerprint (critical for TikTok CDN!)
+    try:
+        from curl_cffi import requests as cffi_req
+
+        proxies = {"http": proxy, "https": proxy} if proxy else None
+        resp = cffi_req.get(
+            target_url,
+            headers=req_headers,
+            proxies=proxies,
+            impersonate="chrome",
+            stream=True,
+            timeout=30,
+            allow_redirects=True,
+        )
+        if resp.status_code >= 400:
+            code = resp.status_code
+            try:
+                resp.close()
+            except Exception:
+                pass
+            raise HTTPException(502, f"Origin CDN returned HTTP {code}. Please re-extract the link.")
+
+        ctype = resp.headers.get("Content-Type") or mimetypes.guess_type(f"a.{entry.get('ext', 'mp4')}")[0] or "video/mp4"
+        if is_m3u8_hint or "mpegurl" in ctype.lower():
+            try:
+                raw_m3u8 = resp.content.decode("utf-8", errors="ignore")
+            finally:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+            fixed_lines = []
+            for line in raw_m3u8.splitlines():
+                s = line.strip()
+                if s and not s.startswith("#") and not s.startswith("http"):
+                    fixed_lines.append(urljoin(str(resp.url or target_url), s))
+                else:
+                    fixed_lines.append(line)
+            body_bytes = ("\n".join(fixed_lines) + "\n").encode("utf-8")
+            return StreamingResponse(
+                iter([body_bytes]),
+                status_code=200,
+                media_type="application/vnd.apple.mpegurl",
+                headers={"Cache-Control": "no-store", "Content-Length": str(len(body_bytes))},
+            )
+
+        resp_headers: dict[str, str] = {
+            "Accept-Ranges": resp.headers.get("Accept-Ranges") or "bytes",
+            "Cache-Control": "no-store",
+        }
+        for h in ("Content-Length", "Content-Range"):
+            val = resp.headers.get(h)
+            if val:
+                resp_headers[h] = val
+        if download:
+            fname = _safe_filename(entry.get("title", "video"), entry.get("ext", "mp4"))
+            resp_headers["Content-Disposition"] = f'attachment; filename="{fname}"'
+
+        def _iter_cffi() -> Iterator[bytes]:
+            try:
+                for chunk in resp.iter_content(chunk_size=65536):
+                    if chunk:
+                        yield chunk
+            finally:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+
+        return StreamingResponse(
+            _iter_cffi(),
+            status_code=resp.status_code or 200,
+            media_type=ctype,
+            headers=resp_headers,
+        )
+    except HTTPException:
+        raise
+    except ImportError:
+        pass
+    except Exception as e:
+        logger.warning("curl_cffi stream failed, trying urllib fallback: %s", e)
+
+    # Fallback: urllib.request
+    req = urllib.request.Request(target_url, headers=req_headers, method="GET")
     try:
         if proxy:
             opener = urllib.request.build_opener(
@@ -663,7 +774,7 @@ def dl_stream(
 
     status_code = getattr(upstream, "status", 200) or 200
     ctype = upstream.headers.get("Content-Type") or mimetypes.guess_type(f"a.{entry.get('ext', 'mp4')}")[0] or "video/mp4"
-    resp_headers: dict[str, str] = {
+    resp_headers = {
         "Accept-Ranges": upstream.headers.get("Accept-Ranges") or "bytes",
         "Cache-Control": "no-store",
     }
@@ -676,7 +787,7 @@ def dl_stream(
         fname = _safe_filename(entry.get("title", "video"), entry.get("ext", "mp4"))
         resp_headers["Content-Disposition"] = f'attachment; filename="{fname}"'
 
-    if entry.get("ext") == "m3u8" or "mpegurl" in ctype.lower() or target_url.split("?")[0].endswith(".m3u8"):
+    if is_m3u8_hint or "mpegurl" in ctype.lower():
         try:
             raw_m3u8 = upstream.read().decode("utf-8", errors="ignore")
         finally:
