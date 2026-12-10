@@ -14,6 +14,7 @@ Zero-Storage Link Extractor & 1-Hour Expiry Stream URL Engine.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
@@ -178,7 +179,8 @@ def _register_token(
             for old_t, _ in oldest[: len(_tokens) - DL_MAX_TOKENS]:
                 _tokens.pop(old_t, None)
 
-    stream_url = f"{base_url}/dl/stream/{token}?exp={exp}&sig={sig}"
+    clean_ext = re.sub(r"[^a-zA-Z0-9]", "", ext or "mp4").lower() or "mp4"
+    stream_url = f"{base_url}/dl/stream/{token}.{clean_ext}?exp={exp}&sig={sig}"
     download_url = f"{stream_url}&download=1"
     return stream_url, download_url, exp
 
@@ -645,37 +647,61 @@ def dl_extract(body: UrlRequest, request: Request) -> dict[str, Any]:
     }
 
 
-@router.get("/stream/{token}")
-def dl_stream(
+def _b64u_encode(s: str) -> str:
+    return base64.urlsafe_b64encode(s.encode("utf-8")).decode("ascii").rstrip("=")
+
+
+def _b64u_decode(s: str) -> str:
+    pad = "=" * (-len(s) % 4)
+    return base64.urlsafe_b64decode((s + pad).encode("ascii")).decode("utf-8")
+
+
+def _rewrite_m3u8(
+    raw_m3u8: str,
+    origin_url: str,
+    public_base: str,
     token: str,
     exp: int,
     sig: str,
+) -> bytes:
+    """Rewrite every sub-playlist, segment, and URI="..." in an M3U8 through zero-storage /dl/hls/{token}."""
+    def _wrap(uri: str) -> str:
+        abs_u = urljoin(origin_url, uri.strip())
+        return f"{public_base}/dl/hls/{token}?exp={exp}&sig={sig}&u={_b64u_encode(abs_u)}"
+
+    uri_attr_re = re.compile(r'URI="([^"]+)"')
+    out_lines: list[str] = []
+    for raw_line in raw_m3u8.lstrip("\ufeff").splitlines():
+        line = raw_line.strip()
+        if not line:
+            out_lines.append("")
+        elif line.startswith("#"):
+            if 'URI="' in line:
+                line = uri_attr_re.sub(lambda m: f'URI="{_wrap(m.group(1))}"', line)
+            out_lines.append(line)
+        else:
+            out_lines.append(_wrap(line))
+    return ("\n".join(out_lines) + "\n").encode("utf-8")
+
+
+def _proxy_stream_url(
+    target_url: str,
+    entry: dict[str, Any],
     request: Request,
+    token: str,
+    exp: int,
+    sig: str,
     download: int = 0,
 ) -> StreamingResponse:
-    """
-    Zero-storage live stream pass-through from the original CDN URL.
-    - Uses curl_cffi Chrome TLS impersonation + DL_PROXY (fixes TikTok / Cloudflare 403!).
-    - Never writes a single byte to Render disk.
-    - Enforces 1-hour expiry via HMAC signature.
-    - Forwards HTTP Range header (206 Partial Content) for smooth seeking in ExoPlayer.
-    - Resolves relative URLs inside .m3u8 HLS playlists automatically.
-    """
-    _verify_sig(token, exp, sig)
-    with _tokens_lock:
-        entry = _tokens.get(token)
-    if not entry or int(entry.get("expires_at") or 0) < int(time.time()):
-        raise HTTPException(410, "This stream link has expired (1-hour limit).")
-
-    target_url = entry["url"]
     req_headers = dict(entry.get("headers") or {})
     range_header = request.headers.get("range")
     if range_header:
         req_headers["Range"] = range_header
     proxy = _proxy_url()
-    is_m3u8_hint = entry.get("ext") == "m3u8" or target_url.split("?")[0].lower().endswith(".m3u8")
+    base = _public_base(request)
+    is_m3u8_hint = target_url.split("?")[0].lower().endswith(".m3u8")
 
-    # Prefer curl_cffi with Chrome TLS fingerprint (critical for TikTok CDN!)
+    # Prefer curl_cffi with Chrome TLS fingerprint (critical for TikTok, xHamster, Pinterest CDNs!)
     try:
         from curl_cffi import requests as cffi_req
 
@@ -698,7 +724,8 @@ def dl_stream(
             raise HTTPException(502, f"Origin CDN returned HTTP {code}. Please re-extract the link.")
 
         ctype = resp.headers.get("Content-Type") or mimetypes.guess_type(f"a.{entry.get('ext', 'mp4')}")[0] or "video/mp4"
-        if is_m3u8_hint or "mpegurl" in ctype.lower():
+        final_url = str(resp.url or target_url)
+        if is_m3u8_hint or "mpegurl" in ctype.lower() or final_url.split("?")[0].lower().endswith(".m3u8"):
             try:
                 raw_m3u8 = resp.content.decode("utf-8", errors="ignore")
             finally:
@@ -706,14 +733,7 @@ def dl_stream(
                     resp.close()
                 except Exception:
                     pass
-            fixed_lines = []
-            for line in raw_m3u8.splitlines():
-                s = line.strip()
-                if s and not s.startswith("#") and not s.startswith("http"):
-                    fixed_lines.append(urljoin(str(resp.url or target_url), s))
-                else:
-                    fixed_lines.append(line)
-            body_bytes = ("\n".join(fixed_lines) + "\n").encode("utf-8")
+            body_bytes = _rewrite_m3u8(raw_m3u8, final_url, base, token, exp, sig)
             return StreamingResponse(
                 iter([body_bytes]),
                 status_code=200,
@@ -757,7 +777,6 @@ def dl_stream(
     except Exception as e:
         logger.warning("curl_cffi stream failed, trying urllib fallback: %s", e)
 
-    # Fallback: urllib.request
     req = urllib.request.Request(target_url, headers=req_headers, method="GET")
     try:
         if proxy:
@@ -774,6 +793,23 @@ def dl_stream(
 
     status_code = getattr(upstream, "status", 200) or 200
     ctype = upstream.headers.get("Content-Type") or mimetypes.guess_type(f"a.{entry.get('ext', 'mp4')}")[0] or "video/mp4"
+    final_url = getattr(upstream, "url", None) or target_url
+    if is_m3u8_hint or "mpegurl" in ctype.lower() or str(final_url).split("?")[0].lower().endswith(".m3u8"):
+        try:
+            raw_m3u8 = upstream.read().decode("utf-8", errors="ignore")
+        finally:
+            try:
+                upstream.close()
+            except Exception:
+                pass
+        body_bytes = _rewrite_m3u8(raw_m3u8, str(final_url), base, token, exp, sig)
+        return StreamingResponse(
+            iter([body_bytes]),
+            status_code=200,
+            media_type="application/vnd.apple.mpegurl",
+            headers={"Cache-Control": "no-store", "Content-Length": str(len(body_bytes))},
+        )
+
     resp_headers = {
         "Accept-Ranges": upstream.headers.get("Accept-Ranges") or "bytes",
         "Cache-Control": "no-store",
@@ -782,33 +818,9 @@ def dl_stream(
         val = upstream.headers.get(h)
         if val:
             resp_headers[h] = val
-
     if download:
         fname = _safe_filename(entry.get("title", "video"), entry.get("ext", "mp4"))
         resp_headers["Content-Disposition"] = f'attachment; filename="{fname}"'
-
-    if is_m3u8_hint or "mpegurl" in ctype.lower():
-        try:
-            raw_m3u8 = upstream.read().decode("utf-8", errors="ignore")
-        finally:
-            try:
-                upstream.close()
-            except Exception:
-                pass
-        fixed_lines = []
-        for line in raw_m3u8.splitlines():
-            s = line.strip()
-            if s and not s.startswith("#") and not s.startswith("http"):
-                fixed_lines.append(urljoin(target_url, s))
-            else:
-                fixed_lines.append(line)
-        body_bytes = ("\n".join(fixed_lines) + "\n").encode("utf-8")
-        return StreamingResponse(
-            iter([body_bytes]),
-            status_code=200,
-            media_type="application/vnd.apple.mpegurl",
-            headers={"Cache-Control": "no-store", "Content-Length": str(len(body_bytes))},
-        )
 
     def _iter_chunks() -> Iterator[bytes]:
         try:
@@ -829,3 +841,44 @@ def dl_stream(
         media_type=ctype,
         headers=resp_headers,
     )
+
+
+@router.get("/stream/{token_ext}")
+def dl_stream(
+    token_ext: str,
+    exp: int,
+    sig: str,
+    request: Request,
+    download: int = 0,
+) -> StreamingResponse:
+    """Zero-storage live stream pass-through (supports /dl/stream/{token}.m3u8 and .mp4)."""
+    token = token_ext.split(".", 1)[0]
+    _verify_sig(token, exp, sig)
+    with _tokens_lock:
+        entry = _tokens.get(token)
+    if not entry or int(entry.get("expires_at") or 0) < int(time.time()):
+        raise HTTPException(410, "This stream link has expired (1-hour limit).")
+    return _proxy_stream_url(entry["url"], entry, request, token, exp, sig, download=download)
+
+
+@router.get("/hls/{token}")
+def dl_hls_sub(
+    token: str,
+    exp: int,
+    sig: str,
+    u: str,
+    request: Request,
+) -> StreamingResponse:
+    """Zero-storage pass-through for HLS variant playlists (.m3u8) and media segments (.ts/.m4s)."""
+    _verify_sig(token, exp, sig)
+    with _tokens_lock:
+        entry = _tokens.get(token)
+    if not entry or int(entry.get("expires_at") or 0) < int(time.time()):
+        raise HTTPException(410, "This stream link has expired (1-hour limit).")
+    try:
+        target_url = _b64u_decode(u)
+    except Exception:
+        raise HTTPException(400, "Invalid HLS segment URL.")
+    if not target_url.startswith(("http://", "https://")):
+        raise HTTPException(400, "Invalid HLS segment scheme.")
+    return _proxy_stream_url(target_url, entry, request, token, exp, sig, download=0)
