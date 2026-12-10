@@ -210,6 +210,9 @@ def _run_yt_dlp(youtube_url: str) -> dict[str, Any]:
             opts["extractor_args"] = {"youtube": yt_args}
         if use_cookies and cookie_path:
             opts["cookiefile"] = cookie_path
+        proxy = os.environ.get("YT_PROXY", "").strip()
+        if proxy:
+            opts["proxy"] = proxy
         return opts
 
     attempts: list[tuple[str, list[str] | None, bool, bool, bool]] = []
@@ -279,7 +282,12 @@ def _extract_via_innertube(video_id: str) -> dict[str, Any] | None:
                     "Origin": "https://www.youtube.com",
                 },
             )
-            with urllib.request.urlopen(req, timeout=15) as resp:
+            proxy = os.environ.get("YT_PROXY", "").strip()
+            opener = (
+                urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+                if proxy else urllib.request.build_opener()
+            )
+            with opener.open(req, timeout=15) as resp:
                 data = json.loads(resp.read().decode("utf-8", "ignore"))
             sd = data.get("streamingData") or {}
             raw_fmts = (sd.get("formats") or []) + (sd.get("adaptiveFormats") or [])
