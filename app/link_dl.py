@@ -912,24 +912,91 @@ def _extract_tiktok_tikwm(url: str, base_url: str) -> dict[str, Any]:
         "Origin": "https://www.tikwm.com",
         "Referer": "https://www.tikwm.com/",
     }
-    raw = ""
-    try:
-        r = _cffi_request(
-            "POST",
-            "https://www.tikwm.com/api/",
-            use_proxy=False,
-            headers=hdrs,
-            data={"url": url, "hd": "1"},
-            timeout=20,
-        )
-        raw = r.text
-    except Exception:
-        api_url = f"https://www.tikwm.com/api/?url={quote(url, safe='')}&hd=1"
-        raw = _http_get_text(api_url, hdrs, timeout=20)
+    payload: dict[str, Any] = {}
+    for use_px in (False, True):
+        if use_px and not _proxy_url():
+            continue
+        try:
+            r = _cffi_request(
+                "POST",
+                "https://www.tikwm.com/api/",
+                use_proxy=use_px,
+                headers=hdrs,
+                data={"url": url, "hd": "1"},
+                timeout=18,
+            )
+            j = json.loads(r.text) if r.text else {}
+            if isinstance(j, dict) and j.get("code") == 0 and isinstance(j.get("data"), dict):
+                payload = j
+                break
+        except Exception:
+            continue
 
-    payload = json.loads(raw)
-    if not isinstance(payload, dict) or payload.get("code") != 0 or not isinstance(payload.get("data"), dict):
-        raise RuntimeError(str(payload.get("msg") or "TikWM returned no data"))
+    if not payload:
+        # Fallback 2: direct TikTok web page __UNIVERSAL_DATA_FOR_REHYDRATION__ scrape
+        try:
+            tt_hdrs = {
+                "User-Agent": hdrs["User-Agent"],
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": "en-US,en;q=0.9",
+                "Referer": "https://www.tiktok.com/",
+            }
+            tt_ck = cookies_vault.get_cookie_header("tiktok")
+            if tt_ck:
+                tt_hdrs["Cookie"] = tt_ck
+            html, _ = _direct_get_text_with_url(url, tt_hdrs, timeout=20)
+            m_re = re.search(
+                r"""<script[^>]+id=["']__UNIVERSAL_DATA_FOR_REHYDRATION__["'][^>]*>(.*?)</script>""",
+                html,
+                re.DOTALL | re.IGNORECASE,
+            )
+            if m_re:
+                uni = json.loads(m_re.group(1))
+                scope = uni.get("__DEFAULT_SCOPE__") if isinstance(uni, dict) else {}
+                detail = scope.get("webapp.video-detail") if isinstance(scope, dict) else {}
+                item = ((detail.get("itemInfo") or {}).get("itemStruct")) if isinstance(detail, dict) else None
+                if isinstance(item, dict):
+                    vid = item.get("video") if isinstance(item.get("video"), dict) else {}
+                    play_u = str(vid.get("playAddr") or vid.get("downloadAddr") or "").strip()
+                    if not play_u and isinstance(vid.get("bitrateInfo"), list):
+                        for bi in vid["bitrateInfo"]:
+                            ulist = ((bi.get("PlayAddr") or {}).get("UrlList")) if isinstance(bi, dict) else None
+                            if isinstance(ulist, list) and ulist:
+                                play_u = str(ulist[0] or "").strip()
+                                if play_u.startswith("http"):
+                                    break
+                    if play_u.startswith("http"):
+                        title_h = str(item.get("desc") or "TikTok Video").strip()[:120] or "TikTok Video"
+                        thumb_h = str(vid.get("cover") or vid.get("originCover") or "")
+                        s_hdrs = {"User-Agent": hdrs["User-Agent"], "Referer": "https://www.tiktok.com/"}
+                        if tt_ck:
+                            s_hdrs["Cookie"] = tt_ck
+                        s_u, d_u, exp = _register_token(base_url, play_u, s_hdrs, title_h, "mp4")
+                        return {
+                            "title": title_h,
+                            "site": "TikTok",
+                            "media_type": "video",
+                            "file_ext": "mp4",
+                            "duration": int(vid.get("duration") or 0),
+                            "thumbnail": thumb_h,
+                            "storage_mb": 0,
+                            "expires_in": DL_EXPIRE_SECONDS,
+                            "qualities": [{
+                                "format_id": "tt_web_hd",
+                                "label": "HD MP4",
+                                "ext": "mp4",
+                                "size": "",
+                                "kind": "combined",
+                                "direct_url": play_u,
+                                "stream_url": s_u,
+                                "download_url": d_u,
+                                "expires_at": exp,
+                                "expires_in": DL_EXPIRE_SECONDS,
+                            }],
+                        }
+        except Exception as tt_html_err:
+            logger.warning("TikTok HTML rehydration fallback failed: %s", tt_html_err)
+        raise RuntimeError("TikWM and TikTok web fallback returned no data")
     d = payload["data"]
     title = str(d.get("title") or "TikTok Video").strip()
     duration = int(d.get("duration") or 0)
@@ -1246,34 +1313,91 @@ def _extract_douyin(url: str, base_url: str) -> dict[str, Any]:
 
 
 def _extract_rednote(url: str, base_url: str) -> dict[str, Any]:
-    """Watermark-free RedNote (Xiaohongshu) video & photo extractor via __INITIAL_STATE__."""
-    hdrs = {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-            "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-        ),
+    """Watermark-free RedNote (Xiaohongshu) video & photo extractor (desktop + mobile H5)."""
+    desktop_ua = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    )
+    xhs_ck = cookies_vault.get_cookie_header("xiaohongshu") or cookies_vault.get_cookie_header("rednote")
+    hdrs_mobile = {
+        "User-Agent": _MOBILE_UA,
         "Referer": "https://www.xiaohongshu.com/",
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
     }
-    xhs_ck = cookies_vault.get_cookie_header("xiaohongshu") or cookies_vault.get_cookie_header("rednote")
+    hdrs = {
+        "User-Agent": desktop_ua,
+        "Referer": "https://www.xiaohongshu.com/",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+    }
     if xhs_ck:
+        hdrs_mobile["Cookie"] = xhs_ck
         hdrs["Cookie"] = xhs_ck
 
-    html, final_u = _direct_get_text_with_url(url, hdrs, timeout=20)
-    state = _extract_balanced_json(html, "window.__INITIAL_STATE__")
-    note: dict[str, Any] = {}
-    if isinstance(state, dict):
-        note_sec = state.get("note") or {}
+    def _find_note_in_state(st: Any) -> dict[str, Any]:
+        if not isinstance(st, dict):
+            return {}
+        # Desktop format: state.note.noteDetailMap[*].note
+        note_sec = st.get("note")
         if isinstance(note_sec, dict):
-            dmap = note_sec.get("noteDetailMap") or {}
+            dmap = note_sec.get("noteDetailMap")
             if isinstance(dmap, dict):
                 for v in dmap.values():
-                    if isinstance(v, dict) and isinstance(v.get("note"), dict):
-                        note = v["note"]
+                    if isinstance(v, dict) and isinstance(v.get("note"), dict) and v["note"]:
+                        return v["note"]
+            if isinstance(note_sec.get("note"), dict) and note_sec["note"]:
+                return note_sec["note"]
+        # Mobile H5 format: state.noteData.data.noteData
+        nd = st.get("noteData")
+        if isinstance(nd, dict):
+            d1 = nd.get("data")
+            if isinstance(d1, dict) and isinstance(d1.get("noteData"), dict) and d1["noteData"]:
+                return d1["noteData"]
+            if isinstance(nd.get("noteData"), dict) and nd["noteData"]:
+                return nd["noteData"]
+        return {}
+
+    html = ""
+    final_u = url
+    note: dict[str, Any] = {}
+    # Try mobile H5 first (xhslink.com resolves cleanly on iPhone Safari UA without login wall), then desktop
+    for try_hdrs in (hdrs_mobile, hdrs):
+        try:
+            h_txt, f_u = _direct_get_text_with_url(url, try_hdrs, timeout=20)
+            if h_txt:
+                html, final_u = h_txt, f_u
+                for marker in ("window.__INITIAL_STATE__", "window.__INITIAL_SSR_STATE__"):
+                    st = _extract_balanced_json(h_txt, marker)
+                    found = _find_note_in_state(st)
+                    if found:
+                        note = found
                         break
-            if not note and isinstance(note_sec.get("note"), dict):
-                note = note_sec["note"]
+            if note:
+                break
+        except Exception:
+            continue
+
+    # If still empty and we have a note ID, try /discovery/item/<id> preserving xsec_token
+    if not note:
+        m_id = re.search(r"/(?:explore|discovery/item|notes)/([A-Za-z0-9]{16,32})", final_u) or re.search(
+            r"/(?:explore|discovery/item|notes)/([A-Za-z0-9]{16,32})", url
+        )
+        if m_id:
+            q_part = urlsplit(final_u).query
+            disc_u = f"https://www.xiaohongshu.com/discovery/item/{m_id.group(1)}" + (f"?{q_part}" if q_part else "")
+            try:
+                h2, _ = _direct_get_text_with_url(disc_u, hdrs_mobile, timeout=18)
+                if h2:
+                    html = h2
+                    for marker in ("window.__INITIAL_STATE__", "window.__INITIAL_SSR_STATE__"):
+                        st = _extract_balanced_json(h2, marker)
+                        found = _find_note_in_state(st)
+                        if found:
+                            note = found
+                            break
+            except Exception:
+                pass
 
     title = str(note.get("title") or note.get("desc") or "").strip()[:120]
     if not title:
@@ -1315,7 +1439,11 @@ def _extract_rednote(url: str, base_url: str) -> dict[str, Any]:
     consumer = vid_obj.get("consumer") if isinstance(vid_obj.get("consumer"), dict) else {}
     origin_key = str(consumer.get("originVideoKey") or "").strip().lstrip("/")
     if origin_key:
-        _add("xhs_origin", "Original HD No-Watermark", "mp4", f"https://sns-video-bd.xhscdn.com/{origin_key}")
+        _add("xhs_origin_bd", "Original HD No-Watermark", "mp4", f"https://sns-video-bd.xhscdn.com/{origin_key}")
+        _add("xhs_origin_qc", "HD Mirror (QC)", "mp4", f"https://sns-video-qc.xhscdn.com/{origin_key}")
+        _add("xhs_origin_hw", "HD Mirror (HW)", "mp4", f"https://sns-video-hw.xhscdn.com/{origin_key}")
+    if vid_obj.get("url"):
+        _add("xhs_vid_url", "Direct MP4", "mp4", str(vid_obj.get("url")))
 
     media = vid_obj.get("media") if isinstance(vid_obj.get("media"), dict) else {}
     stream = media.get("stream") if isinstance(media.get("stream"), dict) else {}
@@ -1941,6 +2069,14 @@ def dl_extract(body: UrlRequest, request: Request) -> dict[str, Any]:
         probed = _probe_direct_or_cloud_file(url, base, require_non_html=not _is_direct_file_url(url))
         if probed:
             return _ensure_media_meta(probed)
+
+    if yt_streams.youtube_id(url):
+        try:
+            yt_res = _extract_youtube_via_yt_streams(url, base)
+            if yt_res:
+                return _ensure_media_meta(yt_res)
+        except Exception as yt_first_err:
+            logger.warning("YouTube yt_streams primary extract failed, falling back to yt-dlp: %s", yt_first_err)
 
     if _is_terabox_url(url):
         return _ensure_media_meta(_extract_terabox(url, base))
