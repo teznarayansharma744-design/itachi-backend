@@ -87,7 +87,7 @@ def api_call(base_url: str, secret: str, method: str, path: str, body: dict | No
     if data is not None:
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    with urllib.request.urlopen(req, timeout=30) as resp:
+    with urllib.request.urlopen(req, timeout=60) as resp:
         return json.loads(resp.read().decode("utf-8", "ignore"))
 
 
@@ -181,30 +181,99 @@ def _extract_innertube(video_id: str) -> dict[str, Any] | None:
     return None
 
 
+COOKIES_PATH = os.environ.get("COOKIES_PATH", "/data/cookies.txt" if os.path.isdir("/data") else "/tmp/cookies.txt")
+
+
+def ensure_cookies_from_env() -> str | None:
+    import base64, shutil
+    b64 = os.environ.get("YT_COOKIES_B64", "").strip()
+    if b64 and (not os.path.isfile(COOKIES_PATH) or os.path.getsize(COOKIES_PATH) == 0):
+        try:
+            raw = base64.b64decode(b64).decode("utf-8", "ignore")
+            if raw.strip():
+                with open(COOKIES_PATH, "w", encoding="utf-8") as f:
+                    f.write(raw)
+        except Exception:
+            pass
+    if not os.path.isfile(COOKIES_PATH) or os.path.getsize(COOKIES_PATH) == 0:
+        for bundled in ("cookies.txt", "/app/cookies.txt"):
+            if os.path.isfile(bundled) and os.path.getsize(bundled) > 0:
+                try:
+                    shutil.copy2(bundled, COOKIES_PATH)
+                    break
+                except Exception:
+                    return bundled
+    if os.path.isfile(COOKIES_PATH) and os.path.getsize(COOKIES_PATH) > 0:
+        return COOKIES_PATH
+    return None
+
+
+def _resolve_js_runtimes() -> dict[str, dict[str, str]]:
+    import shutil
+    rt: dict[str, dict[str, str]] = {}
+    deno_path = None
+    try:
+        import deno  # type: ignore
+        deno_path = deno.find_deno_bin()
+    except Exception:
+        deno_path = shutil.which("deno")
+    rt["deno"] = {"path": str(deno_path)} if deno_path else {}
+    node_path = shutil.which("node")
+    rt["node"] = {"path": str(node_path)} if node_path else {}
+    return rt
+
+
 def _extract_yt_dlp(video_url: str) -> dict[str, Any] | None:
     try:
         import yt_dlp  # type: ignore
     except ImportError:
         return None
-    opts = {
-        "quiet": True,
-        "no_warnings": True,
-        "skip_download": True,
-        "noplaylist": True,
-        "socket_timeout": 20,
-    }
-    try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            return ydl.extract_info(video_url, download=False)
-    except Exception as exc:
-        log(f"  yt-dlp fallback failed: {exc}")
-        return None
+    cpath = ensure_cookies_from_env()
+    js_rt = _resolve_js_runtimes()
+    log(f"  Using cookies={bool(cpath)} node={js_rt.get('node')} deno={js_rt.get('deno')}")
+    attempts: list[tuple[str, list[str] | None, bool]] = []
+    if cpath:
+        attempts.extend([
+            ("default (cookies+js)", None, True),
+            ("web_safari (cookies+js)", ["web_safari"], True),
+            ("tv+web (cookies+js)", ["tv", "web"], True),
+        ])
+    attempts.extend([
+        ("tv_embedded (js)", ["tv_embedded"], False),
+        ("default (js)", None, False),
+    ])
+    for label, clients, use_c in attempts:
+        opts: dict[str, Any] = {
+            "quiet": True,
+            "no_warnings": True,
+            "skip_download": True,
+            "noplaylist": True,
+            "extract_flat": False,
+            "format": "b/bv*+ba/bv*/ba",
+            "js_runtimes": js_rt,
+            "remote_components": ["ejs:github"],
+            "socket_timeout": 25,
+        }
+        if clients:
+            opts["extractor_args"] = {"youtube": {"player_client": clients}}
+        if use_c and cpath:
+            opts["cookiefile"] = cpath
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(video_url, download=False)
+                if info and info.get("formats"):
+                    return info
+        except Exception as exc:
+            log(f"  yt-dlp [{label}] failed: {exc}")
+    return None
 
 
 def extract_bundle(video_id: str, video_url: str) -> dict[str, Any] | None:
-    info = _extract_innertube(video_id)
-    if not info:
-        info = _extract_yt_dlp(video_url or f"https://www.youtube.com/watch?v={video_id}")
+    vurl = video_url or f"https://www.youtube.com/watch?v={video_id}"
+    if ensure_cookies_from_env():
+        info = _extract_yt_dlp(vurl) or _extract_innertube(video_id)
+    else:
+        info = _extract_innertube(video_id) or _extract_yt_dlp(vurl)
     if not info:
         return None
 

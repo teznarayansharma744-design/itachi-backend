@@ -61,6 +61,7 @@ class TelegramBot:
         self.sync_lock = threading.Lock()
         self.is_syncing = False
         self.wake_event = threading.Event()
+        self.stop_requested = threading.Event()
         self.next_wake_ts: float = 0.0
         self.last_summary: str = "Not run yet"
         self.notify_chat_id: int | None = next(iter(owner_ids), None)
@@ -78,6 +79,15 @@ class TelegramBot:
         )
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8", "ignore"))
+
+    def download_tg_file(self, file_id: str) -> str:
+        info = self.tg_call("getFile", {"file_id": file_id}, timeout=15)
+        fpath = (info.get("result") or {}).get("file_path")
+        if not fpath:
+            raise RuntimeError("Could not get file path from Telegram.")
+        url = f"https://api.telegram.org/file/bot{self.token}/{fpath}"
+        with urllib.request.urlopen(url, timeout=20) as r:
+            return r.read().decode("utf-8", "ignore")
 
     def send_msg(self, chat_id: int, text: str, reply_markup: dict | None = None) -> int | None:
         payload: dict[str, Any] = {
@@ -130,6 +140,9 @@ class TelegramBot:
                 ],
                 [
                     {"text": "Clear All URLs", "callback_data": "clear"},
+                    {"text": "Stop Sync", "callback_data": "stop"},
+                ],
+                [
                     {"text": auto_label, "callback_data": "toggle_auto"},
                 ],
             ]
@@ -161,6 +174,7 @@ class TelegramBot:
                 f"<b>Pending / Expiring:</b> {pending}\n"
                 f"<b>Missing Duration:</b> {no_dur}\n"
                 f"<b>Next Auto-Refresh:</b> {next_str}\n"
+                f"<b>YouTube Cookies:</b> {'Loaded' if sync_core.ensure_cookies_from_env() else 'Not Set (send cookies.txt here)'}\n"
                 f"<b>Auto-Sync:</b> {auto_str}\n"
                 f"<b>Worker:</b> {state}\n"
                 f"<b>Last Run:</b> {self.last_summary}"
@@ -175,6 +189,7 @@ class TelegramBot:
             return 60.0
 
         self.is_syncing = True
+        self.stop_requested.clear()
         status_mid: int | None = None
         try:
             if chat_id:
@@ -221,7 +236,12 @@ class TelegramBot:
                         self.main_keyboard(),
                     )
             else:
+                stop_kb = {"inline_keyboard": [[{"text": "Stop Sync", "callback_data": "stop"}]]}
+                stopped = False
                 for idx, it in enumerate(pending, 1):
+                    if self.stop_requested.is_set():
+                        stopped = True
+                        break
                     vid = it["video_id"]
                     vurl = it.get("video_url") or f"https://www.youtube.com/watch?v={vid}"
                     bundle = sync_core.extract_bundle(vid, vurl)
@@ -254,6 +274,7 @@ class TelegramBot:
                             f"Progress: <code>{idx}/{len(pending)}</code>\n"
                             f"Saved: <b>{ok}</b> | Failed: <b>{failed}</b>\n"
                             f"Expired Deleted: <b>{deleted}</b>",
+                            stop_kb,
                         )
                         last_edit = time.time()
                     time.sleep(0.8)
@@ -264,10 +285,13 @@ class TelegramBot:
                     next_wait = max(30.0, (earliest_exp - REFRESH_BEFORE_EXPIRY_SEC) - time.time())
                 hrs = int(next_wait // 3600)
                 mins = int((next_wait % 3600) // 60)
+                title_line = f"Stream Sync Stopped ({reason})" if stopped else f"Stream Sync Complete ({reason})"
+                rem_left = max(0, len(pending) - ok - failed)
                 done_text = (
-                    f"<b>Stream Sync Complete ({reason})</b>\n\n"
+                    f"<b>{title_line}</b>\n\n"
                     f"<b>Saved (All Qualities + Duration):</b> {ok}/{len(pending)}\n"
                     f"<b>Failed:</b> {failed}\n"
+                    f"<b>Remaining:</b> {rem_left}\n"
                     f"<b>Expired Deleted:</b> {deleted}\n"
                     f"<b>Next Auto-Refresh (60s before expiry):</b> {hrs}h {mins}m"
                 )
@@ -340,6 +364,12 @@ class TelegramBot:
             threading.Thread(target=self.run_sync_job, args=(chat_id, False, "manual"), daemon=True).start()
         elif cmd == "/force_sync":
             threading.Thread(target=self.run_sync_job, args=(chat_id, True, "force"), daemon=True).start()
+        elif cmd == "/stop":
+            if self.is_syncing:
+                self.stop_requested.set()
+                self.send_msg(chat_id, "Stopping sync after current video...", self.main_keyboard())
+            else:
+                self.send_msg(chat_id, "Abhi koi sync chal nahi raha hai.", self.main_keyboard())
         elif cmd == "/prune":
             try:
                 res = sync_core.api_call(self.backend_url, self.secret, "POST", "/admin/streams/sync/prune")
@@ -392,6 +422,12 @@ class TelegramBot:
         elif data == "force_sync":
             self.answer_cb(cb_id, "Force refreshing all...")
             threading.Thread(target=self.run_sync_job, args=(chat_id, True, "force"), daemon=True).start()
+        elif data == "stop":
+            if self.is_syncing:
+                self.stop_requested.set()
+                self.answer_cb(cb_id, "Stopping sync...")
+            else:
+                self.answer_cb(cb_id, "No sync running")
         elif data == "prune":
             self.answer_cb(cb_id, "Deleting expired...")
             self.handle_command(chat_id, "/prune")
@@ -426,8 +462,34 @@ class TelegramBot:
                         msg = upd["message"]
                         from_id = (msg.get("from") or {}).get("id")
                         chat_id = (msg.get("chat") or {}).get("id")
+                        if not chat_id:
+                            continue
+                        doc = msg.get("document")
+                        if doc:
+                            if not self.is_owner(from_id):
+                                self.send_msg(chat_id, "Access denied. Owner only bot.")
+                                continue
+                            fname = (doc.get("file_name") or "").lower()
+                            if fname.endswith(".txt"):
+                                try:
+                                    raw = self.download_tg_file(doc["file_id"])
+                                    if "youtube.com" not in raw and "Netscape" not in raw:
+                                        self.send_msg(chat_id, "Ye valid YouTube <code>cookies.txt</code> file nahi lag rahi.")
+                                    else:
+                                        with open(sync_core.COOKIES_PATH, "w", encoding="utf-8") as cf:
+                                            cf.write(raw)
+                                        cnt = sum(1 for ln in raw.splitlines() if ln.strip() and not ln.startswith("#"))
+                                        self.send_msg(
+                                            chat_id,
+                                            f"<b>Cookies Saved ({cnt} entries)!</b>\nAb <b>Sync Pending Now</b> dabao.",
+                                            self.main_keyboard(),
+                                        )
+                                        self.wake_event.set()
+                                except Exception as exc:
+                                    self.send_msg(chat_id, f"Cookies save failed: <code>{exc}</code>")
+                            continue
                         text = (msg.get("text") or "").strip()
-                        if not text or not chat_id:
+                        if not text:
                             continue
                         if not self.is_owner(from_id):
                             self.send_msg(chat_id, "Access denied. Owner only bot.")
@@ -437,6 +499,31 @@ class TelegramBot:
             except Exception as exc:
                 sync_core.log(f"Telegram polling error: {exc}")
                 time.sleep(3.0)
+
+
+
+
+def start_health_server() -> None:
+    """Bind a tiny HTTP /health endpoint if PORT is set (keeps HF Spaces / Koyeb / Railway alive)."""
+    port_str = os.environ.get("PORT", "").strip()
+    if not port_str or not port_str.isdigit():
+        return
+    port = int(port_str)
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"ok":true,"bot":"itachi-streambot"}')
+
+        def log_message(self, format, *args):
+            return
+
+    srv = ThreadingHTTPServer(("0.0.0.0", port), _Handler)
+    threading.Thread(target=srv.serve_forever, name="health-http", daemon=True).start()
+    sync_core.log(f"Health server listening on 0.0.0.0:{port}")
 
 
 def main() -> None:
@@ -460,6 +547,7 @@ def main() -> None:
         if part.isdigit():
             owners.add(int(part))
 
+    start_health_server()
     bot = TelegramBot(args.token, owners, args.url, args.secret)
     bot.run_forever()
 

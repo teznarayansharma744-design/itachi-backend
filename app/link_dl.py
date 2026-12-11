@@ -389,6 +389,10 @@ def _validate_url(url: str) -> str:
     u = (url or "").strip()
     if not u:
         raise HTTPException(400, "Please paste a valid link.")
+    # Extract first URL if user pasted full share text (e.g. Douyin / RedNote / Kuaishou / TikTok captions)
+    m_url = re.search(r"""https?://[^\s<>"'\]\)）}]+""", u, re.IGNORECASE)
+    if m_url:
+        u = m_url.group(0).rstrip(".,;:!?，。；：！？")
     if not re.match(r"^https?://", u, re.IGNORECASE):
         u = "https://" + u
     parsed = urlsplit(u)
@@ -430,15 +434,22 @@ def _extract_info(url: str) -> dict[str, Any]:
     except Exception:
         pass
 
-    # YouTube: prefer android_vr / tv_embedded (avoids poToken 403) + cookies if configured
+    # YouTube: prefer android_vr / tv_embedded + deno JS runtime + cookies if configured
     if "youtube.com" in url.lower() or "youtu.be" in url.lower():
         opts["extractor_args"] = {
             "youtube": {
                 "player_client": ["android_vr", "tv_embedded", "web"],
             }
         }
+        try:
+            js_rt = yt_streams._resolve_js_runtimes()
+            if js_rt:
+                opts["js_runtimes"] = js_rt
+                opts["remote_components"] = ["ejs:github"]
+        except Exception:
+            pass
         cookie_path = cookies_vault.get_cookie_file("youtube") or (
-            yt_streams._cookie_file() if hasattr(yt_streams, "_cookie_file") else None
+            yt_streams._resolve_cookie_file() if hasattr(yt_streams, "_resolve_cookie_file") else None
         )
         if cookie_path:
             opts["cookiefile"] = cookie_path
@@ -819,24 +830,119 @@ def _is_terabox_url(url: str) -> bool:
     return any(host == d or host.endswith("." + d) for d in _TERABOX_DOMAINS)
 
 
+_MOBILE_UA = (
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) "
+    "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1"
+)
+
+
+def _extract_balanced_json(text: str, marker: str) -> Any:
+    """Locate `marker` in HTML and parse the balanced JSON object following it."""
+    idx = text.find(marker)
+    if idx < 0:
+        return None
+    start = text.find("{", idx + len(marker))
+    if start < 0:
+        return None
+    depth = 0
+    in_str = False
+    esc = False
+    end = -1
+    for i in range(start, len(text)):
+        ch = text[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    end = i + 1
+                    break
+    if end <= start:
+        return None
+    raw = text[start:end]
+    # RedNote / Vue SSR state occasionally embeds bare `undefined`
+    raw = re.sub(r":\s*undefined\b", ":null", raw)
+    return json.loads(raw)
+
+
+def _direct_get_text_with_url(url: str, headers: dict[str, str], timeout: int = 20) -> tuple[str, str]:
+    """Fetch HTML/JSON directly first (no proxy overhead), then fall back to proxy if blocked."""
+    try:
+        r = _cffi_request("GET", url, use_proxy=False, headers=headers, timeout=timeout, allow_redirects=True)
+        if 200 <= r.status_code < 400 and r.text:
+            return r.text, str(getattr(r, "url", "") or url)
+    except Exception:
+        pass
+    return _http_get_text_with_url(url, headers, timeout=timeout)
+
+
+def _is_douyin_url(url: str) -> bool:
+    host = (urlsplit(url).hostname or "").lower()
+    return any(h in host for h in ("douyin.com", "iesdouyin.com"))
+
+
+def _is_rednote_url(url: str) -> bool:
+    host = (urlsplit(url).hostname or "").lower()
+    return any(h in host for h in ("xiaohongshu.com", "xhslink.com", "xhslink.cn", "rednote.com"))
+
+
+def _is_kuaishou_url(url: str) -> bool:
+    host = (urlsplit(url).hostname or "").lower()
+    return any(h in host for h in ("kuaishou.com", "gifshow.com", "chenzhongtech.com", "kwai.com"))
+
+
 def _extract_tiktok_tikwm(url: str, base_url: str) -> dict[str, Any]:
-    """Fast watermark-free HD TikTok extractor via TikWM public API (0 MB server disk)."""
-    api_url = f"https://www.tikwm.com/api/?url={quote(url, safe='')}&hd=1"
+    """Fast watermark-free HD TikTok extractor via TikWM POST API (direct, 0 MB server disk)."""
     hdrs = {
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
             "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
         ),
-        "Accept": "application/json",
+        "Accept": "application/json, text/plain, */*",
+        "Origin": "https://www.tikwm.com",
+        "Referer": "https://www.tikwm.com/",
     }
-    raw = _http_get_text(api_url, hdrs, timeout=20)
+    raw = ""
+    try:
+        r = _cffi_request(
+            "POST",
+            "https://www.tikwm.com/api/",
+            use_proxy=False,
+            headers=hdrs,
+            data={"url": url, "hd": "1"},
+            timeout=20,
+        )
+        raw = r.text
+    except Exception:
+        api_url = f"https://www.tikwm.com/api/?url={quote(url, safe='')}&hd=1"
+        raw = _http_get_text(api_url, hdrs, timeout=20)
+
     payload = json.loads(raw)
     if not isinstance(payload, dict) or payload.get("code") != 0 or not isinstance(payload.get("data"), dict):
         raise RuntimeError(str(payload.get("msg") or "TikWM returned no data"))
     d = payload["data"]
     title = str(d.get("title") or "TikTok Video").strip()
     duration = int(d.get("duration") or 0)
-    thumb = str(d.get("cover") or d.get("origin_cover") or "")
+
+    def _abs(u: Any) -> str:
+        s = str(u or "").strip()
+        if s.startswith("//"):
+            return "https:" + s
+        if s.startswith("/"):
+            return "https://www.tikwm.com" + s
+        return s
+
+    thumb = _abs(d.get("cover") or d.get("origin_cover") or "")
     stream_hdrs = {
         "User-Agent": hdrs["User-Agent"],
         "Referer": "https://www.tiktok.com/",
@@ -845,36 +951,43 @@ def _extract_tiktok_tikwm(url: str, base_url: str) -> dict[str, Any]:
     qualities: list[dict[str, Any]] = []
     seen: set[str] = set()
 
-    def _add(fid: str, label: str, ext: str, u: str, size_bytes: Any, kind: str = "combined") -> None:
-        u = (u or "").strip()
-        if not u.startswith("http") or u in seen:
+    def _add(fid: str, label: str, ext: str, u: Any, size_bytes: Any, kind: str = "combined") -> None:
+        su = _abs(u)
+        if not su.startswith("http") or su in seen:
             return
-        seen.add(u)
-        s_url, dl_url, exp = _register_token(base_url, u, stream_hdrs, title, ext)
+        seen.add(su)
+        s_url, dl_url, exp = _register_token(base_url, su, stream_hdrs, title, ext)
         qualities.append({
             "format_id": fid,
             "label": label,
             "ext": ext,
             "size": _fmt_size(size_bytes),
             "kind": kind,
-            "direct_url": u,
+            "direct_url": su,
             "stream_url": s_url,
             "download_url": dl_url,
             "expires_at": exp,
             "expires_in": DL_EXPIRE_SECONDS,
         })
 
-    _add("tt_hd", "HD No-Watermark", "mp4", str(d.get("hdplay") or ""), d.get("hd_size"))
-    _add("tt_sd", "Standard MP4", "mp4", str(d.get("play") or ""), d.get("size"))
-    _add("tt_wm", "Original MP4", "mp4", str(d.get("wmplay") or ""), d.get("wm_size"))
-    _add("tt_audio", "Audio Only", "mp3", str(d.get("music") or ""), 0, kind="audio")
+    images = d.get("images")
+    if isinstance(images, list) and images:
+        for idx, img_u in enumerate(images[:12]):
+            _add(f"tt_img_{idx}", f"Photo {idx + 1}", "jpg", img_u, 0, kind="image")
+    _add("tt_hd", "HD No-Watermark", "mp4", d.get("hdplay"), d.get("hd_size"))
+    _add("tt_sd", "Standard MP4", "mp4", d.get("play"), d.get("size"))
+    _add("tt_wm", "Original MP4", "mp4", d.get("wmplay"), d.get("wm_size"))
+    _add("tt_audio", "Audio Only", "mp3", d.get("music"), 0, kind="audio")
 
     if not qualities:
-        raise RuntimeError("No TikTok video URLs found")
+        raise RuntimeError("No TikTok video or photo URLs found")
 
+    first_ext = str(qualities[0].get("ext") or "mp4")
     return {
         "title": title,
         "site": "TikTok",
+        "media_type": _classify_media_type(first_ext, ""),
+        "file_ext": first_ext,
         "duration": duration,
         "thumbnail": thumb,
         "storage_mb": 0,
@@ -884,49 +997,566 @@ def _extract_tiktok_tikwm(url: str, base_url: str) -> dict[str, Any]:
 
 
 def _extract_telegram_embed(url: str, base_url: str) -> dict[str, Any]:
-    """Extract direct MP4 from public Telegram post links (t.me/channel/id) via ?embed=1&single=1."""
+    """Extract direct MP4/photo from public Telegram post links (t.me/channel/id)."""
     clean = url.split("?")[0].rstrip("/")
-    embed_url = f"{clean}?embed=1&single=1"
+    parsed = urlsplit(clean)
+    parts = [seg for seg in parsed.path.split("/") if seg]
+    candidate_urls = [f"{clean}?embed=1&single=1", f"{clean}?embed=1"]
+    if len(parts) == 2 and parts[0].lower() not in ("s", "c", "joinchat", "addlist"):
+        candidate_urls.append(f"https://t.me/s/{parts[0]}/{parts[1]}")
+
     hdrs = {
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
             "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
         ),
         "Referer": "https://t.me/",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     }
-    html = _http_get_text(embed_url, hdrs, timeout=20)
-    m_vid = re.search(r"""<video[^>]+src=["']([^"']+)["']""", html, re.IGNORECASE)
-    if not m_vid:
-        m_vid = re.search(r"""https?://cdn[^"'<>\s]+\.mp4[^"'<>\s]*""", html, re.IGNORECASE)
-    if not m_vid:
-        raise RuntimeError("No public video found in Telegram post (private channels or >20MB Telegram web embeds require direct bot link).")
-    vid_url = m_vid.group(1) if m_vid.lastindex else m_vid.group(0)
-    vid_url = vid_url.replace("&amp;", "&").strip()
 
-    m_title = re.search(r'class="tgme_widget_message_text[^"]*"[^>]*>(.*?)</div>', html, re.DOTALL | re.IGNORECASE)
-    title = re.sub(r"<[^>]+>", " ", m_title.group(1)).strip()[:100] if m_title else "Telegram Video"
-    if not title:
-        title = "Telegram Video"
-    s_url, dl_url, exp = _register_token(base_url, vid_url, hdrs, title, "mp4")
-    return {
-        "title": title,
-        "site": "Telegram",
-        "duration": 0,
-        "thumbnail": "",
-        "storage_mb": 0,
-        "expires_in": DL_EXPIRE_SECONDS,
-        "qualities": [{
-            "format_id": "tg_mp4",
-            "label": "Original MP4",
-            "ext": "mp4",
+    vid_url = ""
+    img_urls: list[str] = []
+    title = "Telegram Media"
+    thumb = ""
+
+    for cand in candidate_urls:
+        try:
+            html, _ = _direct_get_text_with_url(cand, hdrs, timeout=18)
+        except Exception:
+            continue
+        if not html:
+            continue
+        m_title = re.search(r'class="tgme_widget_message_text[^"]*"[^>]*>(.*?)</div>', html, re.DOTALL | re.IGNORECASE)
+        if m_title and title == "Telegram Media":
+            t_clean = re.sub(r"<[^>]+>", " ", m_title.group(1)).strip()
+            t_clean = re.sub(r"\s+", " ", t_clean)[:100]
+            if t_clean:
+                title = t_clean
+
+        for pat in (
+            r"""<video[^>]+src=["']([^"']+)["']""",
+            r"""<source[^>]+src=["']([^"']+)["']""",
+            r"""data-video=["']([^"']+)["']""",
+            r"""https?://(?:cdn\d*\.)?telesco\.pe/file/[^"'<>\s]+\.mp4[^"'<>\s]*""",
+            r"""https?://cdn[^"'<>\s]+\.mp4[^"'<>\s]*""",
+        ):
+            m_vid = re.search(pat, html, re.IGNORECASE)
+            if m_vid:
+                u = (m_vid.group(1) if m_vid.lastindex else m_vid.group(0)).replace("&amp;", "&").strip()
+                if u.startswith("//"):
+                    u = "https:" + u
+                if u.startswith("http"):
+                    vid_url = u
+                    break
+
+        if not thumb:
+            m_th = re.search(
+                r"""tgme_widget_message_video_thumb[^>]*background-image:url\(['"]?([^'")]+)['"]?\)""",
+                html,
+                re.IGNORECASE,
+            )
+            if m_th:
+                thumb = m_th.group(1).replace("&amp;", "&").strip()
+
+        if vid_url:
+            break
+
+        # Collect photos if this is an image post
+        for m_ph in re.finditer(
+            r"""tgme_widget_message_photo_wrap[^>]*background-image:url\(['"]?([^'")]+)['"]?\)""",
+            html,
+            re.IGNORECASE,
+        ):
+            pu = m_ph.group(1).replace("&amp;", "&").strip()
+            if pu.startswith("//"):
+                pu = "https:" + pu
+            if pu.startswith("http") and pu not in img_urls:
+                img_urls.append(pu)
+
+    if vid_url:
+        s_url, dl_url, exp = _register_token(base_url, vid_url, hdrs, title, "mp4")
+        return {
+            "title": title,
+            "site": "Telegram",
+            "media_type": "video",
+            "file_ext": "mp4",
+            "duration": 0,
+            "thumbnail": thumb,
+            "storage_mb": 0,
+            "expires_in": DL_EXPIRE_SECONDS,
+            "qualities": [{
+                "format_id": "tg_mp4",
+                "label": "Original MP4",
+                "ext": "mp4",
+                "size": "",
+                "kind": "combined",
+                "direct_url": vid_url,
+                "stream_url": s_url,
+                "download_url": dl_url,
+                "expires_at": exp,
+                "expires_in": DL_EXPIRE_SECONDS,
+            }],
+        }
+
+    if img_urls:
+        qualities: list[dict[str, Any]] = []
+        for idx, pu in enumerate(img_urls[:10]):
+            s_url, dl_url, exp = _register_token(base_url, pu, hdrs, title, "jpg")
+            qualities.append({
+                "format_id": f"tg_img_{idx}",
+                "label": f"Photo {idx + 1}" if len(img_urls) > 1 else "Original Photo",
+                "ext": "jpg",
+                "size": "",
+                "kind": "image",
+                "direct_url": pu,
+                "stream_url": s_url,
+                "download_url": dl_url,
+                "expires_at": exp,
+                "expires_in": DL_EXPIRE_SECONDS,
+            })
+        return {
+            "title": title,
+            "site": "Telegram",
+            "media_type": "image",
+            "file_ext": "jpg",
+            "duration": 0,
+            "thumbnail": img_urls[0],
+            "storage_mb": 0,
+            "expires_in": DL_EXPIRE_SECONDS,
+            "qualities": qualities,
+        }
+
+    raise RuntimeError("No public video/photo found in Telegram post (private channels or >20MB web embeds are restricted by Telegram).")
+
+
+def _extract_douyin(url: str, base_url: str) -> dict[str, Any]:
+    """Watermark-free Douyin extractor via iesdouyin share page window._ROUTER_DATA."""
+    hdrs = {
+        "User-Agent": _MOBILE_UA,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+    }
+    dy_ck = cookies_vault.get_cookie_header("douyin")
+    if dy_ck:
+        hdrs["Cookie"] = dy_ck
+
+    html, final_u = _direct_get_text_with_url(url, hdrs, timeout=20)
+    aweme_id = ""
+    for pat in (
+        r"/(?:video|note|slides)/(\d{10,25})",
+        r"[?&](?:modal_id|aweme_id|item_ids)=(\d{10,25})",
+    ):
+        m = re.search(pat, final_u) or re.search(pat, url)
+        if m:
+            aweme_id = m.group(1)
+            break
+
+    if aweme_id and "iesdouyin.com/share/" not in final_u:
+        share_url = f"https://www.iesdouyin.com/share/video/{aweme_id}/"
+        try:
+            html2, _ = _direct_get_text_with_url(share_url, hdrs, timeout=20)
+            if html2 and ("_ROUTER_DATA" in html2 or "play_addr" in html2):
+                html = html2
+        except Exception:
+            pass
+
+    router_data = _extract_balanced_json(html, "window._ROUTER_DATA")
+    item: dict[str, Any] = {}
+    if isinstance(router_data, dict):
+        loader = router_data.get("loaderData") or {}
+        if isinstance(loader, dict):
+            for v in loader.values():
+                if not isinstance(v, dict):
+                    continue
+                res = v.get("videoInfoRes")
+                if isinstance(res, dict) and isinstance(res.get("item_list"), list) and res["item_list"]:
+                    if isinstance(res["item_list"][0], dict):
+                        item = res["item_list"][0]
+                        break
+
+    title = str(item.get("desc") or "Douyin Video").strip()[:120] or "Douyin Video"
+    duration = int((item.get("duration") or 0) // 1000) if int(item.get("duration") or 0) > 1000 else int(item.get("duration") or 0)
+    thumb = ""
+    video_obj = item.get("video") if isinstance(item.get("video"), dict) else {}
+    cover_obj = video_obj.get("cover") if isinstance(video_obj.get("cover"), dict) else {}
+    if isinstance(cover_obj.get("url_list"), list) and cover_obj["url_list"]:
+        thumb = str(cover_obj["url_list"][0] or "")
+
+    stream_hdrs = {
+        "User-Agent": _MOBILE_UA,
+        "Referer": "https://www.douyin.com/",
+    }
+    qualities: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    def _add(fid: str, label: str, ext: str, u: str, kind: str = "combined") -> None:
+        u = (u or "").strip()
+        if u.startswith("//"):
+            u = "https:" + u
+        if not u.startswith("http") or u in seen:
+            return
+        seen.add(u)
+        s_url, dl_url, exp = _register_token(base_url, u, stream_hdrs, title, ext)
+        qualities.append({
+            "format_id": fid,
+            "label": label,
+            "ext": ext,
             "size": "",
-            "kind": "combined",
-            "direct_url": vid_url,
+            "kind": kind,
+            "direct_url": u,
             "stream_url": s_url,
             "download_url": dl_url,
             "expires_at": exp,
             "expires_in": DL_EXPIRE_SECONDS,
-        }],
+        })
+
+    play_addr = video_obj.get("play_addr") if isinstance(video_obj.get("play_addr"), dict) else {}
+    url_list = play_addr.get("url_list") if isinstance(play_addr.get("url_list"), list) else []
+    for idx, raw_u in enumerate(url_list[:3]):
+        clean_u = str(raw_u or "").replace("/playwm/", "/play/")
+        _add(f"dy_hd_{idx}", "HD No-Watermark" if idx == 0 else f"Mirror {idx + 1}", "mp4", clean_u, "combined")
+
+    # Photo/image notes on Douyin
+    images = item.get("images")
+    if not qualities and isinstance(images, list):
+        for idx, img in enumerate(images[:12]):
+            if isinstance(img, dict) and isinstance(img.get("url_list"), list) and img["url_list"]:
+                _add(f"dy_img_{idx}", f"Photo {idx + 1}", "jpg", str(img["url_list"][0]), "image")
+
+    music = item.get("music") if isinstance(item.get("music"), dict) else {}
+    m_play = music.get("play_url") if isinstance(music.get("play_url"), dict) else {}
+    if isinstance(m_play.get("url_list"), list) and m_play["url_list"]:
+        _add("dy_audio", "Audio Only", "mp3", str(m_play["url_list"][0]), "audio")
+
+    if not qualities:
+        raise RuntimeError("Could not extract Douyin media (upload Douyin cookies in Admin Panel if required).")
+
+    first_ext = str(qualities[0].get("ext") or "mp4")
+    return {
+        "title": title,
+        "site": "Douyin",
+        "media_type": _classify_media_type(first_ext, ""),
+        "file_ext": first_ext,
+        "duration": duration,
+        "thumbnail": thumb,
+        "storage_mb": 0,
+        "expires_in": DL_EXPIRE_SECONDS,
+        "qualities": qualities,
+    }
+
+
+def _extract_rednote(url: str, base_url: str) -> dict[str, Any]:
+    """Watermark-free RedNote (Xiaohongshu) video & photo extractor via __INITIAL_STATE__."""
+    hdrs = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Referer": "https://www.xiaohongshu.com/",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+    }
+    xhs_ck = cookies_vault.get_cookie_header("xiaohongshu") or cookies_vault.get_cookie_header("rednote")
+    if xhs_ck:
+        hdrs["Cookie"] = xhs_ck
+
+    html, final_u = _direct_get_text_with_url(url, hdrs, timeout=20)
+    state = _extract_balanced_json(html, "window.__INITIAL_STATE__")
+    note: dict[str, Any] = {}
+    if isinstance(state, dict):
+        note_sec = state.get("note") or {}
+        if isinstance(note_sec, dict):
+            dmap = note_sec.get("noteDetailMap") or {}
+            if isinstance(dmap, dict):
+                for v in dmap.values():
+                    if isinstance(v, dict) and isinstance(v.get("note"), dict):
+                        note = v["note"]
+                        break
+            if not note and isinstance(note_sec.get("note"), dict):
+                note = note_sec["note"]
+
+    title = str(note.get("title") or note.get("desc") or "").strip()[:120]
+    if not title:
+        m_t = re.search(r"""<meta[^>]+(?:name|property)=["']og:title["'][^>]+content=["']([^"']+)["']""", html, re.IGNORECASE)
+        title = (m_t.group(1).strip()[:120] if m_t else "") or "RedNote Media"
+
+    stream_hdrs = {
+        "User-Agent": hdrs["User-Agent"],
+        "Referer": "https://www.xiaohongshu.com/",
+    }
+    qualities: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    thumb = ""
+
+    def _add(fid: str, label: str, ext: str, u: str, kind: str = "combined") -> None:
+        u = (u or "").strip().replace("\u002F", "/").replace("&amp;", "&")
+        if u.startswith("//"):
+            u = "https:" + u
+        if u.startswith("http://"):
+            u = "https://" + u[7:]
+        if not u.startswith("http") or u in seen:
+            return
+        seen.add(u)
+        s_url, dl_url, exp = _register_token(base_url, u, stream_hdrs, title, ext)
+        qualities.append({
+            "format_id": fid,
+            "label": label,
+            "ext": ext,
+            "size": "",
+            "kind": kind,
+            "direct_url": u,
+            "stream_url": s_url,
+            "download_url": dl_url,
+            "expires_at": exp,
+            "expires_in": DL_EXPIRE_SECONDS,
+        })
+
+    vid_obj = note.get("video") if isinstance(note.get("video"), dict) else {}
+    consumer = vid_obj.get("consumer") if isinstance(vid_obj.get("consumer"), dict) else {}
+    origin_key = str(consumer.get("originVideoKey") or "").strip().lstrip("/")
+    if origin_key:
+        _add("xhs_origin", "Original HD No-Watermark", "mp4", f"https://sns-video-bd.xhscdn.com/{origin_key}")
+
+    media = vid_obj.get("media") if isinstance(vid_obj.get("media"), dict) else {}
+    stream = media.get("stream") if isinstance(media.get("stream"), dict) else {}
+    for codec in ("h264", "h265", "av1"):
+        arr = stream.get(codec)
+        if isinstance(arr, list):
+            for idx, st in enumerate(arr):
+                if not isinstance(st, dict):
+                    continue
+                h = int(st.get("height") or 0)
+                lbl = f"{h}p ({codec.upper()})" if h > 0 else f"HD ({codec.upper()})"
+                if st.get("masterUrl"):
+                    _add(f"xhs_{codec}_{idx}", lbl, "mp4", str(st["masterUrl"]))
+                for b_idx, bu in enumerate(st.get("backupUrls") or []):
+                    _add(f"xhs_{codec}_{idx}_b{b_idx}", f"{lbl} Mirror", "mp4", str(bu))
+
+    # Image notes (or cover thumbnail)
+    img_list = note.get("imageList") if isinstance(note.get("imageList"), list) else []
+    for idx, im in enumerate(img_list[:15]):
+        if not isinstance(im, dict):
+            continue
+        iu = str(im.get("urlDefault") or im.get("urlPre") or "")
+        if not iu and isinstance(im.get("infoList"), list) and im["infoList"]:
+            iu = str(im["infoList"][-1].get("url") or "")
+        if iu and not thumb:
+            thumb = iu.replace("http://", "https://")
+        if not qualities and iu:
+            _add(f"xhs_img_{idx}", f"Photo {idx + 1}", "jpg", iu, "image")
+
+    # Fallback meta/CDN regex if __INITIAL_STATE__ was stripped
+    if not qualities:
+        m_v = re.search(r"""<meta[^>]+(?:name|property)=["']og:video["'][^>]+content=["']([^"']+)["']""", html, re.IGNORECASE)
+        if m_v:
+            _add("xhs_ogv", "HD MP4", "mp4", m_v.group(1))
+    if not qualities:
+        for idx, m_cdn in enumerate(re.finditer(r"""https?://sns-video-[a-z0-9-]+\.xhscdn\.com/[^"'<>\\\s]+""", html)):
+            _add(f"xhs_cdn_{idx}", f"HD MP4" if idx == 0 else f"Mirror {idx + 1}", "mp4", m_cdn.group(0))
+            if len(qualities) >= 3:
+                break
+    if not qualities:
+        m_og_img = re.search(r"""<meta[^>]+(?:name|property)=["']og:image["'][^>]+content=["']([^"']+)["']""", html, re.IGNORECASE)
+        if m_og_img:
+            _add("xhs_ogi", "Original Photo", "jpg", m_og_img.group(1), "image")
+
+    if not qualities:
+        raise RuntimeError("Could not extract RedNote (Xiaohongshu) media. Try uploading RedNote cookies in Admin Panel.")
+
+    first_ext = str(qualities[0].get("ext") or "mp4")
+    return {
+        "title": title,
+        "site": "RedNote (Xiaohongshu)",
+        "media_type": _classify_media_type(first_ext, ""),
+        "file_ext": first_ext,
+        "duration": 0,
+        "thumbnail": thumb,
+        "storage_mb": 0,
+        "expires_in": DL_EXPIRE_SECONDS,
+        "qualities": qualities,
+    }
+
+
+def _extract_kuaishou(url: str, base_url: str) -> dict[str, Any]:
+    """Watermark-free Kuaishou video & photo extractor via pageData / INIT_STATE / APOLLO_STATE."""
+    hdrs = {
+        "User-Agent": _MOBILE_UA,
+        "Referer": "https://www.kuaishou.com/",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+    }
+    ks_ck = cookies_vault.get_cookie_header("kuaishou")
+    if ks_ck:
+        hdrs["Cookie"] = ks_ck
+
+    html, final_u = _direct_get_text_with_url(url, hdrs, timeout=20)
+    title = "Kuaishou Video"
+    thumb = ""
+    video_urls: list[str] = []
+    image_urls: list[str] = []
+
+    def _walk(obj: Any) -> None:
+        nonlocal title, thumb
+        if isinstance(obj, dict):
+            if title == "Kuaishou Video":
+                cap = obj.get("caption") or obj.get("title")
+                if isinstance(cap, str) and cap.strip():
+                    title = cap.strip()[:120]
+            if not thumb:
+                cv = obj.get("coverUrl") or obj.get("poster")
+                if isinstance(cv, str) and cv.startswith("http"):
+                    thumb = cv
+            for k in ("srcNoMark", "photoUrl", "videoUrl", "playUrl"):
+                v = obj.get(k)
+                if isinstance(v, str) and v.startswith("http") and v not in video_urls:
+                    video_urls.append(v)
+            if isinstance(obj.get("mainMvUrls"), list):
+                for mv in obj["mainMvUrls"]:
+                    if isinstance(mv, dict) and isinstance(mv.get("url"), str) and mv["url"].startswith("http"):
+                        if mv["url"] not in video_urls:
+                            video_urls.append(mv["url"])
+            for v in obj.values():
+                if isinstance(v, (dict, list)):
+                    _walk(v)
+        elif isinstance(obj, list):
+            for el in obj:
+                if isinstance(el, (dict, list)):
+                    _walk(el)
+
+    for marker in ("window.pageData", "window.INIT_STATE", "window.__APOLLO_STATE__"):
+        try:
+            data = _extract_balanced_json(html, marker)
+            if data:
+                _walk(data)
+        except Exception:
+            pass
+
+    # Fallback direct MP4 regex on Kuaishou CDNs
+    if not video_urls:
+        unescaped = html.replace("\\u002F", "/").replace("\\/", "/")
+        for m in re.finditer(
+            r"""https?://[^"'<>\s\\]*(?:kwimgs|kwaicdn|yximgs|kscdn)[^"'<>\s\\]*\.mp4[^"'<>\s\\]*""",
+            unescaped,
+            re.IGNORECASE,
+        ):
+            u = m.group(0).replace("&amp;", "&")
+            if u not in video_urls:
+                video_urls.append(u)
+            if len(video_urls) >= 3:
+                break
+
+    stream_hdrs = {
+        "User-Agent": _MOBILE_UA,
+        "Referer": "https://www.kuaishou.com/",
+    }
+    qualities: list[dict[str, Any]] = []
+    for idx, vu in enumerate(video_urls[:4]):
+        s_url, dl_url, exp = _register_token(base_url, vu, stream_hdrs, title, "mp4")
+        qualities.append({
+            "format_id": f"ks_mp4_{idx}",
+            "label": "HD No-Watermark" if idx == 0 else f"Mirror {idx + 1}",
+            "ext": "mp4",
+            "size": "",
+            "kind": "combined",
+            "direct_url": vu,
+            "stream_url": s_url,
+            "download_url": dl_url,
+            "expires_at": exp,
+            "expires_in": DL_EXPIRE_SECONDS,
+        })
+
+    if not qualities and image_urls:
+        for idx, iu in enumerate(image_urls[:12]):
+            s_url, dl_url, exp = _register_token(base_url, iu, stream_hdrs, title, "jpg")
+            qualities.append({
+                "format_id": f"ks_img_{idx}",
+                "label": f"Photo {idx + 1}",
+                "ext": "jpg",
+                "size": "",
+                "kind": "image",
+                "direct_url": iu,
+                "stream_url": s_url,
+                "download_url": dl_url,
+                "expires_at": exp,
+                "expires_in": DL_EXPIRE_SECONDS,
+            })
+
+    if not qualities:
+        raise RuntimeError("Could not extract Kuaishou video. Try uploading Kuaishou cookies in Admin Panel.")
+
+    first_ext = str(qualities[0].get("ext") or "mp4")
+    return {
+        "title": title,
+        "site": "Kuaishou",
+        "media_type": _classify_media_type(first_ext, ""),
+        "file_ext": first_ext,
+        "duration": 0,
+        "thumbnail": thumb,
+        "storage_mb": 0,
+        "expires_in": DL_EXPIRE_SECONDS,
+        "qualities": qualities,
+    }
+
+
+def _extract_youtube_via_yt_streams(url: str, base_url: str) -> dict[str, Any] | None:
+    """Fallback YouTube extractor using yt_streams (deno + ejs:github + cookies + InnerTube)."""
+    vid = yt_streams.youtube_id(url)
+    if not vid:
+        return None
+    data = yt_streams.get_youtube_streams(url, vid)
+    if not isinstance(data, dict) or not data.get("streams"):
+        return None
+    title = str(data.get("title") or "YouTube Video").strip()
+    duration = int(data.get("duration") or 0)
+    thumb = str(data.get("thumbnail") or "")
+    yt_hdrs = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Referer": "https://www.youtube.com/",
+    }
+    raw_audio = str(data.get("audio_url") or "").strip()
+    signed_audio = ""
+    if raw_audio.startswith("http"):
+        signed_audio, _, _ = _register_token(base_url, raw_audio, yt_hdrs, title, "m4a")
+
+    qualities: list[dict[str, Any]] = []
+    for idx, st in enumerate(data.get("streams") or []):
+        if not isinstance(st, dict):
+            continue
+        su = str(st.get("url") or "").strip()
+        if not su.startswith("http"):
+            continue
+        ext = str(st.get("ext") or "mp4").lower()
+        kind = str(st.get("kind") or "combined")
+        is_hls = ".m3u8" in su.lower() or kind == "hls"
+        s_url, dl_url, exp = _register_token(base_url, su, yt_hdrs, title, ext, is_hls=is_hls)
+        qualities.append({
+            "format_id": str(st.get("key") or f"yt_{idx}"),
+            "label": str(st.get("label") or "HD"),
+            "ext": ext,
+            "size": str(st.get("size") or ""),
+            "kind": kind,
+            "direct_url": su,
+            "stream_url": s_url,
+            "download_url": dl_url,
+            "expires_at": exp,
+            "expires_in": DL_EXPIRE_SECONDS,
+        })
+    if not qualities:
+        return None
+    return {
+        "title": title,
+        "site": "YouTube",
+        "media_type": "video",
+        "file_ext": "mp4",
+        "duration": duration,
+        "thumbnail": thumb,
+        "audio_url": signed_audio or raw_audio,
+        "storage_mb": 0,
+        "expires_in": DL_EXPIRE_SECONDS,
+        "qualities": qualities,
     }
 
 
@@ -1170,11 +1800,82 @@ def _extract_terabox(url: str, base_url: str) -> dict[str, Any]:
                 "expires_in": DL_EXPIRE_SECONDS,
             })
 
+    # Fallback: public TeraBox info/download worker when direct API fails or cookies are not uploaded
+    if not qualities:
+        try:
+            w_hdrs = {
+                "User-Agent": ua,
+                "Accept": "application/json, text/plain, */*",
+                "Origin": "https://terabox.hnn.workers.dev",
+                "Referer": "https://terabox.hnn.workers.dev/",
+            }
+            r_info = _cffi_request(
+                "GET",
+                f"https://terabox.hnn.workers.dev/api/get-info?shorturl={quote(short_key)}&pwd=",
+                use_proxy=False,
+                headers=w_hdrs,
+                timeout=18,
+            )
+            w_info = json.loads(r_info.text) if r_info.text else {}
+            w_list = w_info.get("list") if isinstance(w_info, dict) else None
+            if isinstance(w_list, list) and w_list:
+                w_shareid = w_info.get("shareid")
+                w_uk = w_info.get("uk")
+                w_sign = w_info.get("sign")
+                w_ts = w_info.get("timestamp")
+                flat_w: list[dict[str, Any]] = []
+                for it in w_list:
+                    if isinstance(it, dict):
+                        if isinstance(it.get("children"), list) and it["children"]:
+                            flat_w.extend([c for c in it["children"] if isinstance(c, dict)])
+                        else:
+                            flat_w.append(it)
+                for idx, fobj in enumerate(flat_w[:6]):
+                    fname = str(fobj.get("filename") or fobj.get("server_filename") or f"TeraBox File {idx + 1}")
+                    if idx == 0:
+                        title = fname
+                    fs_id = fobj.get("fs_id")
+                    if not fs_id:
+                        continue
+                    r_dl = _cffi_request(
+                        "POST",
+                        "https://terabox.hnn.workers.dev/api/get-download",
+                        use_proxy=False,
+                        headers={**w_hdrs, "Content-Type": "application/json"},
+                        data=json.dumps({
+                            "shareid": w_shareid,
+                            "uk": w_uk,
+                            "sign": w_sign,
+                            "timestamp": w_ts,
+                            "fs_id": fs_id,
+                        }),
+                        timeout=18,
+                    )
+                    w_dl = json.loads(r_dl.text) if r_dl.text else {}
+                    dlink = str(w_dl.get("downloadLink") or "").strip()
+                    if dlink.startswith("http"):
+                        ext = Path(fname).suffix.lstrip(".").lower() or "mp4"
+                        s_url, dl_url, exp = _register_token(base_url, dlink, {"User-Agent": ua}, Path(fname).stem or title, ext)
+                        qualities.append({
+                            "format_id": f"tb_w_{idx}",
+                            "label": f"{Path(fname).stem[:24]} ({ext.upper()})" if len(flat_w) > 1 else f"Original ({ext.upper()})",
+                            "ext": ext,
+                            "size": _fmt_size(fobj.get("size")),
+                            "kind": "combined",
+                            "direct_url": dlink,
+                            "stream_url": s_url,
+                            "download_url": dl_url,
+                            "expires_at": exp,
+                            "expires_in": DL_EXPIRE_SECONDS,
+                        })
+        except Exception as tb_w_err:
+            logger.warning("TeraBox worker fallback failed: %s", tb_w_err)
+
     if not qualities:
         if not tb_cookie:
             raise HTTPException(
                 422,
-                "TeraBox cookies not configured. Upload encrypted terabox.enc in Admin Panel -> Cookies.",
+                "TeraBox cookies not configured and public fallback failed. Upload encrypted terabox.enc in Admin Panel -> Cookies.",
             )
         detail = f"TeraBox did not return downloadable links (errno={last_errno}" + (f": {last_msg}" if last_msg else "") + "). Check if the share link is valid or refresh TeraBox cookies."
         raise HTTPException(422, detail)
@@ -1256,6 +1957,24 @@ def dl_extract(body: UrlRequest, request: Request) -> dict[str, Any]:
         except Exception as tg_err:
             logger.warning("Telegram embed extractor failed, falling back to yt-dlp: %s", tg_err)
 
+    if _is_douyin_url(url):
+        try:
+            return _ensure_media_meta(_extract_douyin(url, base))
+        except Exception as dy_err:
+            logger.warning("Douyin direct extractor failed, falling back to yt-dlp: %s", dy_err)
+
+    if _is_rednote_url(url):
+        try:
+            return _ensure_media_meta(_extract_rednote(url, base))
+        except Exception as xhs_err:
+            logger.warning("RedNote direct extractor failed, falling back to yt-dlp: %s", xhs_err)
+
+    if _is_kuaishou_url(url):
+        try:
+            return _ensure_media_meta(_extract_kuaishou(url, base))
+        except Exception as ks_err:
+            logger.warning("Kuaishou direct extractor failed, falling back to yt-dlp: %s", ks_err)
+
     if _is_xhamster_url(url):
         try:
             return _ensure_media_meta(_extract_xhamster_fallback(url, base))
@@ -1269,6 +1988,13 @@ def dl_extract(body: UrlRequest, request: Request) -> dict[str, Any]:
     except HTTPException:
         raise
     except Exception as e:
+        if yt_streams.youtube_id(url):
+            try:
+                yt_fb = _extract_youtube_via_yt_streams(url, base)
+                if yt_fb:
+                    return _ensure_media_meta(yt_fb)
+            except Exception as ytf_err:
+                logger.warning("YouTube yt_streams fallback failed: %s", ytf_err)
         if _is_xhamster_url(url):
             try:
                 return _ensure_media_meta(_extract_xhamster_fallback(url, base))
