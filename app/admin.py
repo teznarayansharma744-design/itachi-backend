@@ -445,6 +445,29 @@ def admin_delete_cookies(site: str, authorization: str | None = Header(None)):
         raise HTTPException(400, str(exc))
 
 
+# ------------------------------------------------------------------ live remote app config
+
+@router.get("/app-config")
+def admin_get_app_config(authorization: str | None = Header(None)):
+    require_admin(authorization)
+    from . import app_config
+    return app_config.get_app_config()
+
+
+@router.put("/app-config")
+def admin_save_app_config(body: dict, authorization: str | None = Header(None)):
+    require_admin(authorization)
+    from . import app_config
+    return app_config.save_app_config(body)
+
+
+@router.post("/app-config/reset")
+def admin_reset_app_config(authorization: str | None = Header(None)):
+    require_admin(authorization)
+    from . import app_config
+    return app_config.reset_app_config()
+
+
 @router.post("/{kind}")
 def add_item(kind: str, body: NameBody, authorization: str | None = Header(None)):
     require_admin(authorization)

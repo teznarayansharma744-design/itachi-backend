@@ -892,3 +892,14 @@ async def media(
         media_type=msg.file.mime_type or default_type,
         headers=headers,
     )
+
+
+@app.get("/app-config")
+def public_app_config():
+    """Live server-driven app configuration (feature flags, screenshot control, UI texts)."""
+    from fastapi.responses import JSONResponse
+    from . import app_config
+    return JSONResponse(
+        app_config.get_app_config(),
+        headers={"Cache-Control": "no-store"},
+    )
