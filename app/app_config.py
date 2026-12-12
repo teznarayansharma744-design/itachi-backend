@@ -63,6 +63,8 @@ DEFAULT_APP_CONFIG: dict[str, Any] = {
     "enable_saved_tab": True,
     "enable_copy_stream_url": True,
     "enable_demo_mode": True,
+    "web_block_course_download": True,
+    "single_device_policy": "strict",
     # App Lifecycle, Maintenance & Force Update
     "maintenance_mode": False,
     "maintenance_title": "App Under Maintenance",
@@ -91,6 +93,7 @@ _BOOL_KEYS = {
     "enable_saved_tab",
     "enable_copy_stream_url",
     "enable_demo_mode",
+    "web_block_course_download",
     "maintenance_mode",
 }
 
@@ -104,6 +107,7 @@ _STR_KEYS = {
     "update_url",
     "admin_telegram_url",
     "shop_bot",
+    "single_device_policy",
 }
 
 

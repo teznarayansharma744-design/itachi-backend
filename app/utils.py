@@ -19,8 +19,10 @@ def norm(text: str) -> str:
     return (text or "").strip().upper()
 
 
-def make_token(secret: str, key: str, device_id: str, days: int) -> str:
+def make_token(secret: str, key: str, device_id: str, days: int, sid: str = "") -> str:
     payload = {"k": key, "d": device_id, "e": int(time.time() + days * 86400)}
+    if sid:
+        payload["s"] = sid
     body = base64.urlsafe_b64encode(
         json.dumps(payload, separators=(",", ":")).encode()
     ).decode().rstrip("=")

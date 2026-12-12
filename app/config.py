@@ -43,3 +43,11 @@ PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")
 # Plans as name:days:price_in_rupees, separated by commas. 36500 days = lifetime.
 PLANS = os.environ.get("PLANS", "Lifetime:36500:100")
 SUPPORT_USERNAME = os.environ.get("SUPPORT_USERNAME", "Use_r_tg")
+
+# ---- Website + Cloudflare Worker Encrypted Stream Proxy ----
+STREAM_SECRET = os.environ.get("STREAM_SECRET", "")
+CF_STREAM_WORKER_URL = os.environ.get(
+    "CF_STREAM_WORKER_URL",
+    "https://itachi-stream.pankajkumarsharma78084.workers.dev",
+).rstrip("/")
+CORS_ORIGINS = [x.strip() for x in os.environ.get("CORS_ORIGINS", "*").split(",") if x.strip()]

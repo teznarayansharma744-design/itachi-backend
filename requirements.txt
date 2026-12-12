@@ -7,3 +7,4 @@ telethon>=1.36,<2
 python-dotenv>=1.0
 yt-dlp[default,curl-cffi]>=2026.10.0
 deno>=2.3.0
+cryptography>=42.0

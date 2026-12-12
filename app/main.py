@@ -6,6 +6,7 @@ from contextlib import asynccontextmanager
 from datetime import timedelta
 
 from fastapi import FastAPI, Header, HTTPException, Request, Response
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy import select
@@ -38,6 +39,13 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Itachi Universe API", lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=config.CORS_ORIGINS or ["*"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 app.include_router(admin_router)
 app.include_router(shop_router)
 app.include_router(reset_bot.router)
@@ -92,6 +100,8 @@ def premium_key(db, authorization: str | None):
     key = db.get(Key, data["k"])
     if not key or key.revoked or key.expires_at <= utcnow() or key.device_id != data["d"]:
         return None  # revoked, expired, or token from another device
+    if key.active_session_id and data.get("s") and data["s"] != key.active_session_id:
+        return None  # replaced by a newer login session
     return key
 
 
@@ -166,7 +176,11 @@ def password_login(body: LoginBody, request: Request):
             raise HTTPException(403, "This key has been revoked.")
         if match.expires_at <= utcnow():
             raise HTTPException(403, "This key has expired.")
-        token = make_token(config.SECRET_KEY, match.key, device, config.TOKEN_DAYS)
+        import secrets as _sec
+        sid = _sec.token_hex(8)
+        match.active_session_id = sid
+        db.commit()
+        token = make_token(config.SECRET_KEY, match.key, device, config.TOKEN_DAYS, sid=sid)
         return {"token": token, "expires_at": match.expires_at.isoformat() + "Z", "key": match.key}
 
 
@@ -191,7 +205,11 @@ def activate(body: ActivateBody, request: Request):
             raise HTTPException(403, "This key has been revoked.")
         if key.expires_at <= utcnow():
             raise HTTPException(403, "This key has expired.")
-        token = make_token(config.SECRET_KEY, key.key, device, config.TOKEN_DAYS)
+        import secrets as _sec
+        sid = _sec.token_hex(8)
+        key.active_session_id = sid
+        db.commit()
+        token = make_token(config.SECRET_KEY, key.key, device, config.TOKEN_DAYS, sid=sid)
         return {"token": token, "expires_at": key.expires_at.isoformat() + "Z", "has_password": bool(key.password_hash)}
 
 
@@ -559,6 +577,111 @@ def catalog(authorization: str | None = Header(None)):
 
 
 # ---------- Play info ----------
+
+@app.get("/web/play/{lecture_id}")
+def web_play(lecture_id: int, refresh: bool = False, authorization: str | None = Header(None)):
+    """Returns AES-256-GCM encrypted Cloudflare Worker URLs for Website lecture playback.
+    Never exposes raw YouTube or CDN URLs to the browser."""
+    from . import stream_crypto
+
+    with SessionLocal() as db:
+        lec = db.get(Lecture, lecture_id)
+        if not lec:
+            raise HTTPException(404, "Lecture not found.")
+        url = lec.video_url
+        msg_id = lec.video_msg_id
+        if not url and not msg_id:
+            raise HTTPException(404, "Video not available.")
+        k = None
+        if not lec.free:
+            k = premium_key(db, authorization)
+            if k is None:
+                raise HTTPException(403, "Premium required.")
+        if not refresh:
+            row = db.get(LectureView, lecture_id)
+            if row:
+                row.count += 1
+            else:
+                db.add(LectureView(lecture_id=lecture_id, count=1))
+            db.commit()
+        sid = k.active_session_id if k and k.active_session_id else ""
+
+    if not url:
+        return {
+            "kind": "telegram",
+            "url": f"/media/{lecture_id}/video",
+            "audio_url": "",
+            "streams": [],
+            "encrypted": False,
+        }
+
+    worker_base = config.CF_STREAM_WORKER_URL
+    secret = config.STREAM_SECRET
+    use_cf = bool(worker_base and secret)
+
+    def _enc(u: str, kind: str = "video") -> str:
+        if not u or not use_cf:
+            return u
+        return stream_crypto.wrap_worker_url(
+            u,
+            worker_base=worker_base,
+            secret=secret,
+            ttl_sec=1800,
+            sid=sid,
+            kind=kind,
+        )
+
+    vid = _youtube_id(url)
+    if not vid:
+        return {
+            "kind": "hls" if ".m3u8" in url.lower() else "mp4",
+            "url": _enc(url, "hls" if ".m3u8" in url.lower() else "video"),
+            "audio_url": "",
+            "streams": [{"label": "Auto", "height": 0, "kind": "hls" if ".m3u8" in url.lower() else "mp4", "url": _enc(url)}],
+            "encrypted": use_cf,
+        }
+
+    from .yt_streams import get_youtube_streams
+
+    try:
+        bundle = get_youtube_streams(url, vid, force_refresh=refresh)
+    except Exception as exc:
+        raise HTTPException(502, f"Stream extraction failed: {exc}")
+
+    # Prefer muxed / hls streams for browser playback so audio+video play cleanly in one <video> element
+    raw_streams = bundle.get("streams") or []
+    enc_streams = []
+    for st in raw_streams:
+        su = st.get("url") or ""
+        sk = st.get("kind") or "mp4"
+        if not su:
+            continue
+        enc_streams.append({
+            "label": st.get("label") or (f"{st.get('height')}p" if st.get("height") else "Auto"),
+            "height": st.get("height") or 0,
+            "kind": sk,
+            "url": _enc(su, sk),
+        })
+
+    best_url = ""
+    for st in enc_streams:
+        if st["kind"] in ("muxed", "hls", "mp4") and (st["height"] == 720 or st["height"] == 0):
+            best_url = st["url"]
+            break
+    if not best_url and enc_streams:
+        best_url = enc_streams[0]["url"]
+    if not best_url and bundle.get("url"):
+        best_url = _enc(bundle["url"], "video")
+
+    return {
+        "kind": "hls" if any(s["kind"] == "hls" for s in enc_streams) else "mp4",
+        "url": best_url,
+        "audio_url": _enc(bundle.get("audio_url") or "", "audio"),
+        "expires_at_ms": bundle.get("expires_at_ms") or 0,
+        "streams": enc_streams,
+        "encrypted": use_cf,
+    }
+
 
 @app.get("/play/{lecture_id}/streams")
 def play_streams(lecture_id: int, refresh: bool = False, authorization: str | None = Header(None)):

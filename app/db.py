@@ -125,6 +125,7 @@ class Key(Base):
     # Where a password-reset code is sent. Kept private: never shown in the admin panel.
     phone: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
     email: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
+    active_session_id: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
 
 
 class Setting(Base):
@@ -198,6 +199,8 @@ def init_db() -> None:
             conn.execute(text("ALTER TABLE keys ADD COLUMN phone VARCHAR(20)"))
         if "email" not in key_cols:
             conn.execute(text("ALTER TABLE keys ADD COLUMN email VARCHAR(200)"))
+        if "active_session_id" not in key_cols:
+            conn.execute(text("ALTER TABLE keys ADD COLUMN active_session_id VARCHAR(32)"))
     # create_all does not add columns to a table that already exists, so add them here.
     have = {c["name"] for c in inspect(engine).get_columns("lectures")}
     with engine.begin() as conn:
