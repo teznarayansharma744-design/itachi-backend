@@ -346,6 +346,8 @@ def _register_token(
     headers: dict[str, str],
     title: str,
     ext: str,
+    is_hls: bool = False,
+    proxy_segments: bool = False,
 ) -> tuple[str, str, int]:
     """Create a 1-hour signed zero-storage stream URL & download URL in RAM."""
     now = int(time.time())
@@ -379,6 +381,7 @@ def _register_token(
             "headers": clean_headers,
             "title": title,
             "ext": ext or "mp4",
+            "proxy_segments": bool(proxy_segments),
             "created_at": now,
             "expires_at": exp,
         }
@@ -388,8 +391,12 @@ def _register_token(
                 _tokens.pop(old_t, None)
 
     clean_ext = re.sub(r"[^a-zA-Z0-9]", "", ext or "mp4").lower() or "mp4"
-    stream_url = f"{base_url}/dl/stream/{token}.{clean_ext}?exp={exp}&sig={sig}"
-    download_url = f"{stream_url}&download=1"
+    if is_hls:
+        stream_url = f"{base_url}/dl/hls/{token}?exp={exp}&sig={sig}"
+        download_url = f"{base_url}/dl/stream/{token}.{clean_ext}?exp={exp}&sig={sig}&download=1"
+    else:
+        stream_url = f"{base_url}/dl/stream/{token}.{clean_ext}?exp={exp}&sig={sig}"
+        download_url = f"{stream_url}&download=1"
     return stream_url, download_url, exp
 
 
@@ -644,8 +651,20 @@ def _is_mydesi_url(url: str) -> bool:
     return "mydesi" in host
 
 
+def _is_pornoxo_url(url: str) -> bool:
+    host = (urlsplit(url).hostname or "").lower()
+    return "pornoxo" in host
+
+
 def _parse_html_player_sources(page_html: str, page_url: str) -> dict[str, Any] | None:
-    """Extract video qualities from HTML5 player attributes (data-sources JSON, data-src, data-poster, <source>)."""
+    """
+    Extract video qualities from HTML5 / JS / KVS / ahcdn players:
+    - data-sources JSON (Mydesi, custom HTML5 players)
+    - data-src / <source src> / <video src>
+    - ahcdn.com HLS (.m3u8) & MP4 streams (Pornoxo & mirrors)
+    - KVS flashvars (video_url / video_alt_url / video_alt_url2) & JS sources arrays
+    - Generic embedded .m3u8 / .mp4 URLs in scripts
+    """
     import html as _html
     import json as _json
 
@@ -668,22 +687,41 @@ def _parse_html_player_sources(page_html: str, page_url: str) -> dict[str, Any] 
         if m_t:
             title = _html.unescape(m_t.group(1)).strip()
     if title:
-        title = re.sub(r"\s*[–—|-]\s*Mydesi\d*\.net\s*$", "", title, flags=re.IGNORECASE).strip()
+        title = re.sub(r"\s*[–—|-]\s*(?:Mydesi\d*\.net|Pornoxo\d*\.com|Pornoxo)\s*$", "", title, flags=re.IGNORECASE).strip()
     title = title or "Video"
 
     thumb = ""
     for pat in (
         r'data-poster=["\']([^"\']+)["\']',
         r'\bposter=["\']([^"\']+)["\']',
+        r'preview_url\s*[:=]\s*["\']([^"\']+)["\']',
         r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']',
     ):
         mt = re.search(pat, page_html, re.IGNORECASE)
-        if mt and mt.group(1).strip().startswith(("http://", "https://")):
-            thumb = _html.unescape(mt.group(1).strip())
-            break
+        if mt:
+            cand_t = _html.unescape(mt.group(1).strip()).replace("\\/", "/")
+            if cand_t.startswith("//"):
+                cand_t = "https:" + cand_t
+            if cand_t.startswith(("http://", "https://")):
+                thumb = cand_t
+                break
 
     raw_sources: list[tuple[str, str]] = []
     seen_urls: set[str] = set()
+
+    def _add_src(lbl: str, u: str) -> None:
+        u = _html.unescape((u or "").strip()).replace("\\/", "/")
+        if u.startswith("//"):
+            u = "https:" + u
+        if not u.startswith(("http://", "https://")):
+            return
+        low = u.lower()
+        if any(bad in low for bad in (".jpg", ".jpeg", ".png", ".webp", ".gif", ".vtt", ".srt", "/seg-", "thumb", "sprite", "preview.mp4")):
+            return
+        if u in seen_urls:
+            return
+        seen_urls.add(u)
+        raw_sources.append((lbl.strip(), u))
 
     # 1. data-sources="[{&quot;label&quot;:&quot;HD&quot;,&quot;src&quot;:&quot;https://...mp4&quot;},...]"
     for m_ds in re.finditer(r'data-sources=["\'](\[.*?\])["\']', page_html, re.IGNORECASE | re.DOTALL):
@@ -694,25 +732,69 @@ def _parse_html_player_sources(page_html: str, page_url: str) -> dict[str, Any] 
                     if not isinstance(item, dict):
                         continue
                     u = str(item.get("src") or item.get("file") or item.get("url") or "").strip()
-                    if not u.startswith(("http://", "https://")) or u in seen_urls:
-                        continue
                     lbl = str(item.get("label") or item.get("quality") or item.get("res") or "").strip()
-                    seen_urls.add(u)
-                    raw_sources.append((lbl, u))
+                    _add_src(lbl, u)
         except Exception:
             continue
 
-    # 2. Fallback: data-src="https://...mp4|.m3u8" or <source src="...">
+    # 2. HTML5 data-src / <source> / <video>
     for pat in (
-        r'data-src=["\'](https?://[^"\']+\.(?:mp4|m3u8|webm)(?:\?[^"\']*)?)["\']',
-        r'<source[^>]+src=["\'](https?://[^"\']+\.(?:mp4|m3u8|webm)(?:\?[^"\']*)?)["\']',
-        r'<video[^>]+src=["\'](https?://[^"\']+\.(?:mp4|m3u8|webm)(?:\?[^"\']*)?)["\']',
+        r'data-src=["\']((?:https?:)?//[^"\']+\.(?:mp4|m3u8|webm)(?:\?[^"\']*)?)["\']',
+        r'<source[^>]+src=["\']((?:https?:)?//[^"\']+\.(?:mp4|m3u8|webm)(?:\?[^"\']*)?)["\']',
+        r'<video[^>]+src=["\']((?:https?:)?//[^"\']+\.(?:mp4|m3u8|webm)(?:\?[^"\']*)?)["\']',
     ):
         for m in re.finditer(pat, page_html, re.IGNORECASE):
-            u = _html.unescape(m.group(1).strip())
-            if u not in seen_urls:
-                seen_urls.add(u)
-                raw_sources.append(("", u))
+            _add_src("", m.group(1))
+
+    # 3. JS-unescaped scan for ahcdn.com HLS/MP4, KVS flashvars, JWPlayer/VideoJS sources, & embedded .m3u8
+    js_html = page_html.replace("\\/", "/")
+
+    # 3a. JS object sources: {src/file/url: "https://...", label/res/title: "720p"}
+    for m_obj in re.finditer(
+        r'\{[^{}]{0,260}?(?:"(?:src|file|url|video_url)"|\b(?:src|file|url|video_url))\s*:\s*["\']((?:https?:)?//[^"\']+\.(?:m3u8|mp4|webm)[^"\']*)["\'][^{}]{0,160}?\}',
+        js_html,
+        re.IGNORECASE,
+    ):
+        blk = m_obj.group(0)
+        u = m_obj.group(1)
+        ml = re.search(r'(?:"(?:label|res|quality|title)"|\b(?:label|res|quality|title))\s*:\s*["\']([^"\']{1,24})["\']', blk, re.IGNORECASE)
+        _add_src(ml.group(1) if ml else "", u)
+
+    # 3b. KVS player flashvars: video_url, video_alt_url, video_alt_url2, video_alt_url3
+    for m_kvs in re.finditer(
+        r'\b(video(?:_alt)?_url\d*)\s*[:=]\s*["\']((?:https?:)?//[^"\']+)["\']',
+        js_html,
+        re.IGNORECASE,
+    ):
+        key_name = m_kvs.group(1).lower()
+        u = m_kvs.group(2)
+        if ".m3u8" in u.lower() or ".mp4" in u.lower() or "ahcdn.com" in u.lower():
+            lbl = ""
+            m_txt = re.search(rf'{re.escape(key_name)}_text\s*[:=]\s*["\']([^"\']{{1,20}})["\']', js_html, re.IGNORECASE)
+            if m_txt:
+                lbl = m_txt.group(1)
+            _add_src(lbl, u)
+
+    # 3c. Explicit ahcdn.com HLS (.m3u8) and MP4 URLs (Pornoxo / AhCDN)
+    for m_ah in re.finditer(
+        r'((?:https?:)?//[a-z0-9.-]*ahcdn\.com/[^"\'\s<>\\]+?(?:\.m3u8|\.mp4)(?:\?[^"\'\s<>\\]*)?)',
+        js_html,
+        re.IGNORECASE,
+    ):
+        u = m_ah.group(1)
+        if ".m3u8" in u.lower():
+            _add_src("HLS Auto", u)
+        elif "/media=hls" not in u.lower():
+            _add_src("", u)
+
+    # 3d. Generic embedded HLS .m3u8 playlists in page scripts
+    if not raw_sources:
+        for m_hls in re.finditer(
+            r'((?:https?:)?//[^"\'\s<>\\]+\.m3u8(?:\?[^"\'\s<>\\]*)?)',
+            js_html,
+            re.IGNORECASE,
+        ):
+            _add_src("HLS Auto", m_hls.group(1))
 
     if not raw_sources:
         return None
@@ -726,23 +808,48 @@ def _parse_html_player_sources(page_html: str, page_url: str) -> dict[str, Any] 
 
 
 def _extract_html_player_sources(url: str, base_url: str) -> dict[str, Any] | None:
-    page_html = _cffi_fetch_text(url)
+    parsed_u = urlsplit(url)
+    origin = f"{parsed_u.scheme}://{parsed_u.netloc}/" if parsed_u.scheme and parsed_u.netloc else ""
+    fetch_hdrs = {
+        "User-Agent": (
+            "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+        ),
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    if origin:
+        fetch_hdrs["Referer"] = origin
+    page_html = _http_get_text(url, fetch_hdrs, timeout=22)
     parsed_data = _parse_html_player_sources(page_html, url)
     if not parsed_data:
         return None
 
     title = parsed_data["title"]
     thumb = parsed_data["thumbnail"]
-    origin = parsed_data["origin"]
-    host = (urlsplit(url).hostname or "Web").lower()
-    site = "Mydesi" if "mydesi" in host else host.replace("www.", "").split(".")[0].capitalize()
-    headers = {"Referer": origin, "Origin": origin.rstrip("/")} if origin else {}
+    origin = parsed_data["origin"] or origin
+    host = (parsed_u.hostname or "Web").lower()
+    if "mydesi" in host:
+        site = "Mydesi"
+    elif "pornoxo" in host:
+        site = "Pornoxo"
+    else:
+        site = host.replace("www.", "").split(".")[0].capitalize()
+
+    stream_hdrs: dict[str, str] = {
+        "User-Agent": fetch_hdrs["User-Agent"],
+        "Referer": url,
+    }
+    if origin:
+        stream_hdrs["Origin"] = origin.rstrip("/")
 
     qualities: list[dict[str, Any]] = []
     for idx, (lbl, media_url) in enumerate(parsed_data["sources"]):
-        is_hls = ".m3u8" in media_url.lower()
-        ext = "m3u8" if is_hls else ("webm" if ".webm" in media_url.lower() else "mp4")
-        kind = "hls" if is_hls else "mp4"
+        low_m = media_url.lower()
+        is_hls = ".m3u8" in low_m
+        is_ahcdn = "ahcdn.com" in low_m
+        ext = "m3u8" if is_hls else ("webm" if ".webm" in low_m else "mp4")
+        kind = "hls" if is_hls else "combined"
         height = 0
         mh = re.search(r"(\d{3,4})p", (lbl + " " + media_url).lower())
         if mh:
@@ -751,35 +858,42 @@ def _extract_html_player_sources(url: str, base_url: str) -> dict[str, Any] | No
             height = 720
         elif lbl.upper() == "SD":
             height = 480
-        label = lbl or (f"{height}p" if height else ("HLS" if is_hls else "MP4"))
-        tok = _register_token(
+        label = lbl or (f"{height}p" if height else ("HLS Auto" if is_hls else "MP4"))
+        s_url, dl_url, exp = _register_token(
+            base_url,
             media_url,
-            headers=headers,
-            title=title,
-            ext="mp4" if is_hls else ext,
+            stream_hdrs,
+            title,
+            "mp4" if is_hls else ext,
             is_hls=is_hls,
+            proxy_segments=is_ahcdn or is_hls,
         )
         qualities.append({
-            "format_id": f"html_{idx}_{label.lower()}",
-            "label": f"{label} ({ext.upper()})" if ext.upper() not in label.upper() else label,
+            "format_id": f"html_{idx}_{re.sub(r'[^a-z0-9]+', '_', label.lower()).strip('_') or 'v'}",
+            "label": f"{label} ({ext.upper()})" if (not is_hls and ext.upper() not in label.upper()) else label,
             "height": height,
             "ext": ext,
             "size": "",
             "kind": kind,
-            "direct_url": media_url,
-            "stream_url": f"/dl/hls/{tok}" if is_hls else f"/dl/stream/{tok}.{ext}",
-            "download_url": f"/dl/stream/{tok}.{ext}?dl=1",
-            "expires_at": int(time.time()) + TOKEN_TTL_SECONDS,
+            "direct_url": s_url if (is_ahcdn or is_hls) else media_url,
+            "stream_url": s_url,
+            "download_url": dl_url,
+            "expires_at": exp,
+            "expires_in": DL_EXPIRE_SECONDS,
         })
 
     return {
         "title": title,
         "site": site,
+        "media_type": "video",
+        "file_ext": qualities[0]["ext"] if qualities else "mp4",
         "duration": 0,
         "thumbnail": thumb,
-        "formats": qualities,
+        "storage_mb": 0,
+        "expires_in": DL_EXPIRE_SECONDS,
         "qualities": qualities,
     }
+
 
 def _is_xhamster_url(url: str) -> bool:
     host = (urlsplit(url).hostname or "").lower()
@@ -2464,13 +2578,13 @@ def dl_extract(body: UrlRequest, request: Request) -> dict[str, Any]:
         except Exception as ks_err:
             logger.warning("Kuaishou direct extractor failed, falling back to yt-dlp: %s", ks_err)
 
-    if _is_mydesi_url(url):
+    if _is_mydesi_url(url) or _is_pornoxo_url(url):
         try:
             md_res = _extract_html_player_sources(url, base)
             if md_res:
                 return _ensure_media_meta(md_res)
         except Exception as md_err:
-            logger.warning("Mydesi direct extractor failed, falling back to yt-dlp: %s", md_err)
+            logger.warning("Direct HTML/ahcdn extractor failed, falling back to yt-dlp: %s", md_err)
 
     if _is_xhamster_url(url):
         try:
@@ -2601,7 +2715,7 @@ def _proxy_stream_url(
     proxy = _proxy_url()
     base = _public_base(request)
     is_m3u8_hint = target_url.split("?")[0].lower().endswith(".m3u8")
-    needs_cookie_proxy = bool(req_headers.get("Cookie"))
+    needs_cookie_proxy = bool(req_headers.get("Cookie") or entry.get("proxy_segments"))
 
     # --- Fast low-RAM path: direct stdlib urllib (zero native C memory leak) ---
     try:
