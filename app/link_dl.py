@@ -2910,3 +2910,432 @@ def dl_hls_sub(
     if not target_url.startswith(("http://", "https://")):
         raise HTTPException(400, "Invalid HLS segment scheme.")
     return _proxy_stream_url(target_url, entry, request, token, exp, sig, download=0)
+
+
+# ==================== TRANSCRIPT & SRT EXTRACTOR (/dl/subtitles) ====================
+
+class SubtitleRequest(BaseModel):
+    url: str = Field(..., min_length=4, max_length=2000)
+    lang: str = Field(default="auto", max_length=24)
+
+
+def _fmt_srt_ts(seconds: float) -> str:
+    ms_total = max(0, int(round(seconds * 1000)))
+    hrs = ms_total // 3_600_000
+    mins = (ms_total % 3_600_000) // 60_000
+    secs = (ms_total % 60_000) // 1000
+    ms = ms_total % 1000
+    return f"{hrs:02d}:{mins:02d}:{secs:02d},{ms:03d}"
+
+
+def _fmt_short_ts(seconds: float) -> str:
+    s_total = max(0, int(seconds))
+    hrs = s_total // 3600
+    mins = (s_total % 3600) // 60
+    secs = s_total % 60
+    return f"{hrs:02d}:{mins:02d}:{secs:02d}" if hrs > 0 else f"{mins:02d}:{secs:02d}"
+
+
+def _clean_sub_text(text: str) -> str:
+    import html as _html
+    t = _html.unescape(text or "")
+    t = re.sub(r"<[^>]+>", "", t)
+    t = t.replace("\r", " ").replace("\n", " ")
+    t = re.sub(r"\s+", " ", t).strip()
+    return t
+
+
+def _segments_to_outputs(segments: list[dict[str, Any]]) -> tuple[str, str, str]:
+    """Convert [{start, end, text}] into (srt_text, plain_transcript, timestamped_text)."""
+    cleaned: list[dict[str, Any]] = []
+    for seg in segments:
+        txt = _clean_sub_text(str(seg.get("text") or ""))
+        if not txt:
+            continue
+        st = max(0.0, float(seg.get("start") or 0.0))
+        en = float(seg.get("end") or (st + 2.5))
+        if en <= st:
+            en = st + 2.0
+        # Deduplicate overlapping consecutive identical lines (common in auto-captions)
+        if cleaned and cleaned[-1]["text"] == txt and abs(st - cleaned[-1]["start"]) < 1.5:
+            cleaned[-1]["end"] = max(cleaned[-1]["end"], en)
+            continue
+        cleaned.append({"start": st, "end": en, "text": txt})
+
+    srt_lines: list[str] = []
+    ts_lines: list[str] = []
+    plain_parts: list[str] = []
+    for idx, seg in enumerate(cleaned, start=1):
+        srt_lines.append(f"{idx}\n{_fmt_srt_ts(seg['start'])} --> {_fmt_srt_ts(seg['end'])}\n{seg['text']}\n")
+        ts_lines.append(f"[{_fmt_short_ts(seg['start'])}] {seg['text']}")
+        plain_parts.append(seg["text"])
+    return "\n".join(srt_lines).strip() + ("\n" if srt_lines else ""), " ".join(plain_parts).strip(), "\n".join(ts_lines).strip()
+
+
+def _parse_json3_subtitles(raw_text: str) -> list[dict[str, Any]]:
+    data = json.loads(raw_text)
+    segs: list[dict[str, Any]] = []
+    for ev in data.get("events") or []:
+        if not isinstance(ev, dict):
+            continue
+        parts = ev.get("segs")
+        if not isinstance(parts, list):
+            continue
+        txt = "".join(str(p.get("utf8") or "") for p in parts if isinstance(p, dict))
+        txt = _clean_sub_text(txt)
+        if not txt:
+            continue
+        st = float(ev.get("tStartMs") or 0) / 1000.0
+        dur = float(ev.get("dDurationMs") or 2500) / 1000.0
+        segs.append({"start": st, "end": st + max(0.5, dur), "text": txt})
+    return segs
+
+
+def _parse_vtt_or_srt(raw_text: str) -> list[dict[str, Any]]:
+    def _to_sec(ts: str) -> float:
+        ts = ts.strip().replace(",", ".")
+        parts = ts.split(":")
+        if len(parts) == 3:
+            return int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
+        if len(parts) == 2:
+            return int(parts[0]) * 60 + float(parts[1])
+        return float(parts[0])
+
+    segs: list[dict[str, Any]] = []
+    ts_re = re.compile(r"(\d{1,2}:)?\d{2}:\d{2}[.,]\d{3}\s*-->\s*(\d{1,2}:)?\d{2}:\d{2}[.,]\d{3}")
+    blocks = re.split(r"\r?\n\r?\n+", raw_text.lstrip("\ufeff"))
+    for blk in blocks:
+        lines = [ln.strip() for ln in blk.splitlines() if ln.strip()]
+        if not lines:
+            continue
+        ts_idx = -1
+        for i, ln in enumerate(lines):
+            if "-->" in ln and ts_re.search(ln):
+                ts_idx = i
+                break
+        if ts_idx < 0:
+            continue
+        arrow = lines[ts_idx].split("-->")
+        try:
+            st = _to_sec(arrow[0].strip().split()[0])
+            en = _to_sec(arrow[1].strip().split()[0])
+        except Exception:
+            continue
+        txt = _clean_sub_text(" ".join(lines[ts_idx + 1:]))
+        if txt:
+            segs.append({"start": st, "end": en, "text": txt})
+    return segs
+
+
+def _parse_xml_timedtext(raw_text: str) -> list[dict[str, Any]]:
+    import xml.etree.ElementTree as ET
+    segs: list[dict[str, Any]] = []
+    root = ET.fromstring(raw_text.encode("utf-8", "ignore"))
+    for el in root.iter():
+        tag = el.tag.split("}")[-1].lower()
+        if tag in ("text", "p"):
+            txt = _clean_sub_text("".join(el.itertext()))
+            if not txt:
+                continue
+            if "t" in el.attrib:
+                st = float(el.attrib.get("t") or 0) / 1000.0
+                dur = float(el.attrib.get("d") or 2500) / 1000.0
+            else:
+                st = float(el.attrib.get("start") or 0)
+                dur = float(el.attrib.get("dur") or 2.5)
+            segs.append({"start": st, "end": st + max(0.5, dur), "text": txt})
+    return segs
+
+
+def _parse_any_subtitle_payload(raw_text: str) -> list[dict[str, Any]]:
+    s = (raw_text or "").lstrip("\ufeff").strip()
+    if not s:
+        return []
+    if s.startswith("{"):
+        try:
+            return _parse_json3_subtitles(s)
+        except Exception:
+            pass
+    if "-->" in s:
+        segs = _parse_vtt_or_srt(s)
+        if segs:
+            return segs
+    if s.startswith("<"):
+        try:
+            return _parse_xml_timedtext(s)
+        except Exception:
+            pass
+    return []
+
+
+def _extract_youtube_subtitles_innertube(video_id: str, requested_lang: str = "auto") -> dict[str, Any] | None:
+    """Fast zero-storage YouTube caption extractor via InnerTube /youtubei/v1/player."""
+    proxy = yt_streams._resolve_proxy() if hasattr(yt_streams, "_resolve_proxy") else _proxy_url()
+    proxy_modes = [True, False] if proxy else [False]
+    clients = [
+        (
+            "28",
+            "1.61.48",
+            {
+                "clientName": "ANDROID_VR",
+                "clientVersion": "1.61.48",
+                "deviceMake": "Oculus",
+                "deviceModel": "Quest 3",
+                "osName": "Android",
+                "osVersion": "12L",
+                "androidSdkVersion": 32,
+                "hl": "en",
+                "gl": "IN",
+            },
+            "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L) gzip",
+            False,
+        ),
+        (
+            "56",
+            "1.20250310.01.00",
+            {"clientName": "WEB_EMBEDDED_PLAYER", "clientVersion": "1.20250310.01.00", "hl": "en", "gl": "IN"},
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            True,
+        ),
+    ]
+
+    tracks: list[dict[str, Any]] = []
+    title = "YouTube Video"
+    used_opener = None
+
+    for use_px in proxy_modes:
+        opener = (
+            urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+            if (use_px and proxy) else urllib.request.build_opener()
+        )
+        for cid, cver, ctx, ua, is_embed in clients:
+            try:
+                ctx_obj: dict[str, Any] = {"client": ctx}
+                if is_embed:
+                    ctx_obj["thirdParty"] = {"embedUrl": "https://www.youtube.com/"}
+                payload = {"videoId": video_id, "contentCheckOk": True, "racyCheckOk": True, "context": ctx_obj}
+                req = urllib.request.Request(
+                    "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "User-Agent": ua,
+                        "X-YouTube-Client-Name": cid,
+                        "X-YouTube-Client-Version": cver,
+                        "Origin": "https://www.youtube.com",
+                    },
+                )
+                with opener.open(req, timeout=14) as resp:
+                    data = json.loads(resp.read().decode("utf-8", "ignore"))
+                vd = data.get("videoDetails") or {}
+                if vd.get("title"):
+                    title = str(vd["title"]).strip()
+                cap_list = (((data.get("captions") or {}).get("playerCaptionsTracklistRenderer") or {}).get("captionTracks")) or []
+                if isinstance(cap_list, list) and cap_list:
+                    tracks = [t for t in cap_list if isinstance(t, dict) and t.get("baseUrl")]
+                    used_opener = opener
+                    break
+            except Exception:
+                continue
+        if tracks:
+            break
+
+    if not tracks or used_opener is None:
+        return None
+
+    languages: list[dict[str, Any]] = []
+    seen_codes: set[str] = set()
+    parsed_tracks: list[dict[str, Any]] = []
+    for t in tracks:
+        code = str(t.get("languageCode") or "").strip()
+        if not code:
+            continue
+        is_auto = str(t.get("kind") or "").lower() == "asr"
+        name_obj = t.get("name") or {}
+        name = str(name_obj.get("simpleText") or "").strip()
+        if not name and isinstance(name_obj.get("runs"), list):
+            name = "".join(str(r.get("text") or "") for r in name_obj["runs"] if isinstance(r, dict)).strip()
+        name = name or code.upper()
+        key = f"{code}:{'a' if is_auto else 'm'}"
+        if key in seen_codes:
+            continue
+        seen_codes.add(key)
+        parsed_tracks.append({"code": code, "name": name, "auto": is_auto, "baseUrl": str(t["baseUrl"])})
+        languages.append({"code": code, "name": f"{name} (Auto)" if (is_auto and "auto" not in name.lower()) else name, "auto": is_auto})
+
+    if not parsed_tracks:
+        return None
+
+    req_l = (requested_lang or "auto").strip().lower()
+    chosen = None
+    if req_l and req_l != "auto":
+        # Prefer exact manual, then exact auto, then prefix match
+        for t in parsed_tracks:
+            if t["code"].lower() == req_l and not t["auto"]:
+                chosen = t
+                break
+        if not chosen:
+            for t in parsed_tracks:
+                if t["code"].lower() == req_l or t["code"].lower().startswith(req_l + "-"):
+                    chosen = t
+                    break
+    if not chosen:
+        # Default priority: manual en -> manual hi -> any manual -> auto en -> auto hi -> first track
+        for pref in (("en", False), ("hi", False), (None, False), ("en", True), ("hi", True), (None, True)):
+            p_code, p_auto = pref
+            for t in parsed_tracks:
+                if t["auto"] != p_auto:
+                    continue
+                if p_code is None or t["code"].lower().startswith(p_code):
+                    chosen = t
+                    break
+            if chosen:
+                break
+    if not chosen:
+        chosen = parsed_tracks[0]
+
+    base_u = chosen["baseUrl"]
+    fetch_urls = [
+        base_u + ("&fmt=json3" if "fmt=" not in base_u else ""),
+        base_u + ("&fmt=vtt" if "fmt=" not in base_u else ""),
+        base_u,
+    ]
+    segs: list[dict[str, Any]] = []
+    for fu in fetch_urls:
+        try:
+            req = urllib.request.Request(fu, headers={"User-Agent": "Mozilla/5.0"})
+            with used_opener.open(req, timeout=14) as r:
+                raw_sub = r.read(5 * 1024 * 1024).decode("utf-8", "ignore")
+            segs = _parse_any_subtitle_payload(raw_sub)
+            if segs:
+                break
+        except Exception:
+            continue
+
+    if not segs:
+        return None
+
+    srt_txt, plain_txt, ts_txt = _segments_to_outputs(segs)
+    return {
+        "ok": True,
+        "title": title,
+        "site": "YouTube",
+        "language": chosen["code"],
+        "language_name": chosen["name"],
+        "is_auto": chosen["auto"],
+        "languages": languages,
+        "srt": srt_txt,
+        "transcript": plain_txt,
+        "timestamped": ts_txt,
+        "segment_count": len(segs),
+    }
+
+
+@router.post("/subtitles")
+def dl_subtitles(body: SubtitleRequest) -> dict[str, Any]:
+    """Extract clean SRT subtitles + plain & timestamped transcript from YouTube or any yt-dlp site (0 MB disk)."""
+    url = _validate_url(body.url)
+    req_lang = (body.lang or "auto").strip()
+
+    # 1. Fast InnerTube path for YouTube
+    vid = yt_streams.youtube_id(url)
+    if vid:
+        try:
+            res = _extract_youtube_subtitles_innertube(vid, req_lang)
+            if res:
+                return res
+        except Exception as exc:
+            logger.warning("YouTube InnerTube subtitle extract failed, falling back to yt-dlp: %s", exc)
+
+    # 2. Universal yt-dlp metadata subtitle extractor (Render 512 MB safe)
+    import yt_dlp
+    opts: dict[str, Any] = {
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+        "noplaylist": True,
+        "writesubtitles": True,
+        "writeautomaticsub": True,
+        "socket_timeout": 22,
+        "retries": 1,
+    }
+    proxy = _proxy_url()
+    if proxy:
+        opts["proxy"] = proxy
+
+    with yt_streams._ytdlp_sem:
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=False)
+        except Exception as exc:
+            raise HTTPException(422, f"Could not extract subtitles from this link: {str(exc)[:160]}")
+        finally:
+            gc.collect()
+
+    if not isinstance(info, dict):
+        raise HTTPException(422, "No subtitle metadata returned for this link.")
+
+    manual_subs = info.get("subtitles") if isinstance(info.get("subtitles"), dict) else {}
+    auto_subs = info.get("automatic_captions") if isinstance(info.get("automatic_captions"), dict) else {}
+
+    candidates: list[dict[str, Any]] = []
+    languages: list[dict[str, Any]] = []
+    for is_auto, src_map in ((False, manual_subs), (True, auto_subs)):
+        for code, fmts in src_map.items():
+            if not isinstance(fmts, list) or not fmts:
+                continue
+            code_s = str(code).strip()
+            if code_s.lower() == "live_chat":
+                continue
+            best_f = None
+            for ext_pref in ("json3", "vtt", "srt", "srv3", "ttml"):
+                for f in fmts:
+                    if isinstance(f, dict) and str(f.get("ext") or "").lower() == ext_pref and f.get("url"):
+                        best_f = f
+                        break
+                if best_f:
+                    break
+            if not best_f:
+                best_f = next((f for f in fmts if isinstance(f, dict) and f.get("url")), None)
+            if not best_f:
+                continue
+            name = str(best_f.get("name") or code_s.upper()).strip()
+            candidates.append({"code": code_s, "name": name, "auto": is_auto, "url": str(best_f["url"])})
+            languages.append({"code": code_s, "name": f"{name} (Auto)" if (is_auto and "auto" not in name.lower()) else name, "auto": is_auto})
+
+    if not candidates:
+        raise HTTPException(422, "No subtitles or captions available for this video.")
+
+    req_l = req_lang.lower()
+    chosen = None
+    if req_l and req_l != "auto":
+        chosen = next((c for c in candidates if c["code"].lower() == req_l and not c["auto"]), None) or next(
+            (c for c in candidates if c["code"].lower() == req_l or c["code"].lower().startswith(req_l + "-")), None
+        )
+    if not chosen:
+        for p_code, p_auto in (("en", False), ("hi", False), (None, False), ("en", True), ("hi", True), (None, True)):
+            chosen = next((c for c in candidates if c["auto"] == p_auto and (p_code is None or c["code"].lower().startswith(p_code))), None)
+            if chosen:
+                break
+    if not chosen:
+        chosen = candidates[0]
+
+    raw_sub = _http_get_text(chosen["url"], {"User-Agent": "Mozilla/5.0"}, timeout=18)
+    segs = _parse_any_subtitle_payload(raw_sub)
+    if not segs:
+        raise HTTPException(422, "Subtitle track was empty or in an unsupported format.")
+
+    srt_txt, plain_txt, ts_txt = _segments_to_outputs(segs)
+    return {
+        "ok": True,
+        "title": str(info.get("title") or "Video").strip(),
+        "site": str(info.get("extractor_key") or info.get("extractor") or urlsplit(url).hostname or "Web"),
+        "language": chosen["code"],
+        "language_name": chosen["name"],
+        "is_auto": chosen["auto"],
+        "languages": languages[:40],
+        "srt": srt_txt,
+        "transcript": plain_txt,
+        "timestamped": ts_txt,
+        "segment_count": len(segs),
+    }
