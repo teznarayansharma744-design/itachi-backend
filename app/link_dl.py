@@ -15,6 +15,7 @@ Zero-Storage Link Extractor & 1-Hour Expiry Stream URL Engine.
 from __future__ import annotations
 
 import base64
+import gc
 import hashlib
 import hmac
 import json
@@ -366,6 +367,13 @@ def _register_token(
         )
 
     with _tokens_lock:
+        if len(_tokens) >= 250:
+            now_t = int(time.time())
+            expired_k = [k for k, v in _tokens.items() if int(v.get("expires_at") or 0) <= now_t]
+            for k in expired_k:
+                _tokens.pop(k, None)
+            while len(_tokens) >= 250:
+                _tokens.pop(next(iter(_tokens)), None)
         _tokens[token] = {
             "url": direct_url,
             "headers": clean_headers,
@@ -476,6 +484,7 @@ def _extract_info(url: str) -> dict[str, Any]:
             first = next((e for e in info["entries"] if isinstance(e, dict)), None)
             if first:
                 info = first
+        gc.collect()
         return info
 
 
@@ -2187,11 +2196,15 @@ def _rewrite_m3u8(
     token: str,
     exp: int,
     sig: str,
+    proxy_segments: bool = True,
 ) -> bytes:
-    """Rewrite every sub-playlist, segment, and URI="..." in an M3U8 through zero-storage /dl/hls/{token}."""
-    def _wrap(uri: str) -> str:
+    """Rewrite M3U8 playlists cleanly. Only proxies segments through Render when auth cookies are required."""
+    def _wrap(uri: str, force_proxy: bool = False) -> str:
         abs_u = urljoin(origin_url, uri.strip())
-        return f"{public_base}/dl/hls/{token}?exp={exp}&sig={sig}&u={_b64u_encode(abs_u)}"
+        is_sub_pl = abs_u.split("?")[0].lower().endswith(".m3u8")
+        if force_proxy or proxy_segments or is_sub_pl:
+            return f"{public_base}/dl/hls/{token}?exp={exp}&sig={sig}&u={_b64u_encode(abs_u)}"
+        return abs_u
 
     uri_attr_re = re.compile(r'URI="([^"]+)"')
     out_lines: list[str] = []
@@ -2201,7 +2214,7 @@ def _rewrite_m3u8(
             out_lines.append("")
         elif line.startswith("#"):
             if 'URI="' in line:
-                line = uri_attr_re.sub(lambda m: f'URI="{_wrap(m.group(1))}"', line)
+                line = uri_attr_re.sub(lambda m: f'URI="{_wrap(m.group(1), force_proxy=proxy_segments)}"', line)
             out_lines.append(line)
         else:
             out_lines.append(_wrap(line))
@@ -2217,6 +2230,12 @@ def _proxy_stream_url(
     sig: str,
     download: int = 0,
 ) -> StreamingResponse:
+    """
+    Ultra-low-RAM stream pass-through for Render 512MB instances:
+    1. Uses lightweight stdlib urllib.request FIRST (~100KB RAM/stream, zero libcurl/BoringSSL leaks).
+    2. Falls back to curl_cffi ONLY if origin CDN blocks urllib with 403/451.
+    3. Caps M3U8 buffering to 2MB and streams media in 32KB chunks.
+    """
     req_headers = dict(entry.get("headers") or {})
     range_header = request.headers.get("range")
     if range_header:
@@ -2224,9 +2243,69 @@ def _proxy_stream_url(
     proxy = _proxy_url()
     base = _public_base(request)
     is_m3u8_hint = target_url.split("?")[0].lower().endswith(".m3u8")
+    needs_cookie_proxy = bool(req_headers.get("Cookie"))
 
-    # Prefer DIRECT CDN connection first (saves 99%+ of DL_PROXY bandwidth!);
-    # fall back to DL_PROXY ONLY if the origin CDN explicitly rejects direct IP with 403/451.
+    # --- Fast low-RAM path: direct stdlib urllib (zero native C memory leak) ---
+    try:
+        req = urllib.request.Request(target_url, headers=req_headers, method="GET")
+        upstream = urllib.request.urlopen(req, timeout=22)
+        status_code = getattr(upstream, "status", 200) or 200
+        ctype = upstream.headers.get("Content-Type") or mimetypes.guess_type(f"a.{entry.get('ext', 'mp4')}")[0] or "video/mp4"
+        final_url = str(getattr(upstream, "url", None) or target_url)
+        if is_m3u8_hint or "mpegurl" in ctype.lower() or final_url.split("?")[0].lower().endswith(".m3u8"):
+            try:
+                raw_m3u8 = upstream.read(2 * 1024 * 1024).decode("utf-8", errors="ignore")
+            finally:
+                try:
+                    upstream.close()
+                except Exception:
+                    pass
+            body_bytes = _rewrite_m3u8(raw_m3u8, final_url, base, token, exp, sig, proxy_segments=needs_cookie_proxy)
+            return StreamingResponse(
+                iter([body_bytes]),
+                status_code=200,
+                media_type="application/vnd.apple.mpegurl",
+                headers={"Cache-Control": "no-store", "Content-Length": str(len(body_bytes))},
+            )
+
+        resp_headers = {
+            "Accept-Ranges": upstream.headers.get("Accept-Ranges") or "bytes",
+            "Cache-Control": "no-store",
+        }
+        for h in ("Content-Length", "Content-Range"):
+            val = upstream.headers.get(h)
+            if val:
+                resp_headers[h] = val
+        if download:
+            fname = _safe_filename(entry.get("title", "video"), entry.get("ext", "mp4"))
+            resp_headers["Content-Disposition"] = f'attachment; filename="{fname}"'
+
+        def _iter_urllib() -> Iterator[bytes]:
+            try:
+                while True:
+                    chunk = upstream.read(32768)
+                    if not chunk:
+                        break
+                    yield chunk
+            finally:
+                try:
+                    upstream.close()
+                except Exception:
+                    pass
+
+        return StreamingResponse(
+            _iter_urllib(),
+            status_code=status_code,
+            media_type=ctype,
+            headers=resp_headers,
+        )
+    except urllib.error.HTTPError as he:
+        if he.code not in (403, 451, 503):
+            raise HTTPException(502, f"Origin CDN returned HTTP {he.code}. Please re-extract the link.")
+    except Exception:
+        pass
+
+    # --- Fallback path: curl_cffi (only when origin CDN blocks stdlib TLS fingerprint) ---
     try:
         resp = _cffi_request(
             "get",
@@ -2235,7 +2314,7 @@ def _proxy_stream_url(
             headers=req_headers,
             impersonate="chrome",
             stream=True,
-            timeout=30,
+            timeout=25,
             allow_redirects=True,
         )
         if resp.status_code in (403, 451) and proxy:
@@ -2250,7 +2329,7 @@ def _proxy_stream_url(
                 headers=req_headers,
                 impersonate="chrome",
                 stream=True,
-                timeout=30,
+                timeout=25,
                 allow_redirects=True,
             )
         if resp.status_code >= 400:
@@ -2265,16 +2344,19 @@ def _proxy_stream_url(
         final_url = str(resp.url or target_url)
         if is_m3u8_hint or "mpegurl" in ctype.lower() or final_url.split("?")[0].lower().endswith(".m3u8"):
             try:
-                # NOTE: curl_cffi with stream=True leaves resp.content empty unless read via iter_content()!
-                chunks = [c for c in resp.iter_content(chunk_size=65536) if c]
-                raw_bytes = b"".join(chunks) if chunks else (resp.content or b"")
-                raw_m3u8 = raw_bytes.decode("utf-8", errors="ignore")
+                buf = bytearray()
+                for c in resp.iter_content(chunk_size=32768):
+                    if c:
+                        buf.extend(c)
+                        if len(buf) >= 2 * 1024 * 1024:
+                            break
+                raw_m3u8 = bytes(buf).decode("utf-8", errors="ignore")
             finally:
                 try:
                     resp.close()
                 except Exception:
                     pass
-            body_bytes = _rewrite_m3u8(raw_m3u8, final_url, base, token, exp, sig)
+            body_bytes = _rewrite_m3u8(raw_m3u8, final_url, base, token, exp, sig, proxy_segments=needs_cookie_proxy)
             return StreamingResponse(
                 iter([body_bytes]),
                 status_code=200,
@@ -2282,7 +2364,7 @@ def _proxy_stream_url(
                 headers={"Cache-Control": "no-store", "Content-Length": str(len(body_bytes))},
             )
 
-        resp_headers: dict[str, str] = {
+        resp_headers = {
             "Accept-Ranges": resp.headers.get("Accept-Ranges") or "bytes",
             "Cache-Control": "no-store",
         }
@@ -2296,7 +2378,7 @@ def _proxy_stream_url(
 
         def _iter_cffi() -> Iterator[bytes]:
             try:
-                for chunk in resp.iter_content(chunk_size=65536):
+                for chunk in resp.iter_content(chunk_size=32768):
                     if chunk:
                         yield chunk
             finally:
@@ -2313,75 +2395,8 @@ def _proxy_stream_url(
         )
     except HTTPException:
         raise
-    except ImportError:
-        pass
-    except Exception as e:
-        logger.warning("curl_cffi stream failed, trying urllib fallback: %s", e)
-
-    req = urllib.request.Request(target_url, headers=req_headers, method="GET")
-    try:
-        if proxy:
-            opener = urllib.request.build_opener(
-                urllib.request.ProxyHandler({"http": proxy, "https": proxy})
-            )
-            upstream = opener.open(req, timeout=25)
-        else:
-            upstream = urllib.request.urlopen(req, timeout=25)
-    except urllib.error.HTTPError as e:
-        raise HTTPException(502, f"Origin CDN returned HTTP {e.code}. Please re-extract the link.")
     except Exception as e:
         raise HTTPException(502, f"Could not reach origin stream: {str(e)[:120]}")
-
-    status_code = getattr(upstream, "status", 200) or 200
-    ctype = upstream.headers.get("Content-Type") or mimetypes.guess_type(f"a.{entry.get('ext', 'mp4')}")[0] or "video/mp4"
-    final_url = getattr(upstream, "url", None) or target_url
-    if is_m3u8_hint or "mpegurl" in ctype.lower() or str(final_url).split("?")[0].lower().endswith(".m3u8"):
-        try:
-            raw_m3u8 = upstream.read().decode("utf-8", errors="ignore")
-        finally:
-            try:
-                upstream.close()
-            except Exception:
-                pass
-        body_bytes = _rewrite_m3u8(raw_m3u8, str(final_url), base, token, exp, sig)
-        return StreamingResponse(
-            iter([body_bytes]),
-            status_code=200,
-            media_type="application/vnd.apple.mpegurl",
-            headers={"Cache-Control": "no-store", "Content-Length": str(len(body_bytes))},
-        )
-
-    resp_headers = {
-        "Accept-Ranges": upstream.headers.get("Accept-Ranges") or "bytes",
-        "Cache-Control": "no-store",
-    }
-    for h in ("Content-Length", "Content-Range"):
-        val = upstream.headers.get(h)
-        if val:
-            resp_headers[h] = val
-    if download:
-        fname = _safe_filename(entry.get("title", "video"), entry.get("ext", "mp4"))
-        resp_headers["Content-Disposition"] = f'attachment; filename="{fname}"'
-
-    def _iter_chunks() -> Iterator[bytes]:
-        try:
-            while True:
-                chunk = upstream.read(65536)
-                if not chunk:
-                    break
-                yield chunk
-        finally:
-            try:
-                upstream.close()
-            except Exception:
-                pass
-
-    return StreamingResponse(
-        _iter_chunks(),
-        status_code=status_code,
-        media_type=ctype,
-        headers=resp_headers,
-    )
 
 
 @router.get("/stream/{token_ext}")
