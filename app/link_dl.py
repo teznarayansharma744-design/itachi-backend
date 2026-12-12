@@ -638,6 +638,149 @@ _XH_HOST_RE = re.compile(r"(^|\.)xhamster\d*\.(com|desi|one|tv|xxx|live|porn|sex
 _XH_M3U8_RE = re.compile(r'https://[^"\'<>\s]*?_TPL_\.(?:h264|av1)\.mp4\.m3u8[^"\'<>\s]*')
 
 
+
+def _is_mydesi_url(url: str) -> bool:
+    host = (urlsplit(url).hostname or "").lower()
+    return "mydesi" in host
+
+
+def _parse_html_player_sources(page_html: str, page_url: str) -> dict[str, Any] | None:
+    """Extract video qualities from HTML5 player attributes (data-sources JSON, data-src, data-poster, <source>)."""
+    import html as _html
+    import json as _json
+
+    if not page_html:
+        return None
+
+    parsed = urlsplit(page_url)
+    origin = f"{parsed.scheme}://{parsed.netloc}/" if parsed.scheme and parsed.netloc else ""
+
+    title = ""
+    m_h1 = re.search(r"<h1[^>]*>(.*?)</h1>", page_html, re.IGNORECASE | re.DOTALL)
+    if m_h1:
+        title = re.sub(r"<[^>]+>", "", _html.unescape(m_h1.group(1))).strip()
+    if not title:
+        m_og = re.search(r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)', page_html, re.IGNORECASE)
+        if m_og:
+            title = _html.unescape(m_og.group(1)).strip()
+    if not title:
+        m_t = re.search(r"<title[^>]*>(.*?)</title>", page_html, re.IGNORECASE | re.DOTALL)
+        if m_t:
+            title = _html.unescape(m_t.group(1)).strip()
+    if title:
+        title = re.sub(r"\s*[–—|-]\s*Mydesi\d*\.net\s*$", "", title, flags=re.IGNORECASE).strip()
+    title = title or "Video"
+
+    thumb = ""
+    for pat in (
+        r'data-poster=["\']([^"\']+)["\']',
+        r'\bposter=["\']([^"\']+)["\']',
+        r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']',
+    ):
+        mt = re.search(pat, page_html, re.IGNORECASE)
+        if mt and mt.group(1).strip().startswith(("http://", "https://")):
+            thumb = _html.unescape(mt.group(1).strip())
+            break
+
+    raw_sources: list[tuple[str, str]] = []
+    seen_urls: set[str] = set()
+
+    # 1. data-sources="[{&quot;label&quot;:&quot;HD&quot;,&quot;src&quot;:&quot;https://...mp4&quot;},...]"
+    for m_ds in re.finditer(r'data-sources=["\'](\[.*?\])["\']', page_html, re.IGNORECASE | re.DOTALL):
+        try:
+            arr = _json.loads(_html.unescape(m_ds.group(1)))
+            if isinstance(arr, list):
+                for item in arr:
+                    if not isinstance(item, dict):
+                        continue
+                    u = str(item.get("src") or item.get("file") or item.get("url") or "").strip()
+                    if not u.startswith(("http://", "https://")) or u in seen_urls:
+                        continue
+                    lbl = str(item.get("label") or item.get("quality") or item.get("res") or "").strip()
+                    seen_urls.add(u)
+                    raw_sources.append((lbl, u))
+        except Exception:
+            continue
+
+    # 2. Fallback: data-src="https://...mp4|.m3u8" or <source src="...">
+    for pat in (
+        r'data-src=["\'](https?://[^"\']+\.(?:mp4|m3u8|webm)(?:\?[^"\']*)?)["\']',
+        r'<source[^>]+src=["\'](https?://[^"\']+\.(?:mp4|m3u8|webm)(?:\?[^"\']*)?)["\']',
+        r'<video[^>]+src=["\'](https?://[^"\']+\.(?:mp4|m3u8|webm)(?:\?[^"\']*)?)["\']',
+    ):
+        for m in re.finditer(pat, page_html, re.IGNORECASE):
+            u = _html.unescape(m.group(1).strip())
+            if u not in seen_urls:
+                seen_urls.add(u)
+                raw_sources.append(("", u))
+
+    if not raw_sources:
+        return None
+
+    return {
+        "title": title,
+        "thumbnail": thumb,
+        "origin": origin,
+        "sources": raw_sources,
+    }
+
+
+def _extract_html_player_sources(url: str, base_url: str) -> dict[str, Any] | None:
+    page_html = _cffi_fetch_text(url)
+    parsed_data = _parse_html_player_sources(page_html, url)
+    if not parsed_data:
+        return None
+
+    title = parsed_data["title"]
+    thumb = parsed_data["thumbnail"]
+    origin = parsed_data["origin"]
+    host = (urlsplit(url).hostname or "Web").lower()
+    site = "Mydesi" if "mydesi" in host else host.replace("www.", "").split(".")[0].capitalize()
+    headers = {"Referer": origin, "Origin": origin.rstrip("/")} if origin else {}
+
+    qualities: list[dict[str, Any]] = []
+    for idx, (lbl, media_url) in enumerate(parsed_data["sources"]):
+        is_hls = ".m3u8" in media_url.lower()
+        ext = "m3u8" if is_hls else ("webm" if ".webm" in media_url.lower() else "mp4")
+        kind = "hls" if is_hls else "mp4"
+        height = 0
+        mh = re.search(r"(\d{3,4})p", (lbl + " " + media_url).lower())
+        if mh:
+            height = int(mh.group(1))
+        elif lbl.upper() == "HD":
+            height = 720
+        elif lbl.upper() == "SD":
+            height = 480
+        label = lbl or (f"{height}p" if height else ("HLS" if is_hls else "MP4"))
+        tok = _register_token(
+            media_url,
+            headers=headers,
+            title=title,
+            ext="mp4" if is_hls else ext,
+            is_hls=is_hls,
+        )
+        qualities.append({
+            "format_id": f"html_{idx}_{label.lower()}",
+            "label": f"{label} ({ext.upper()})" if ext.upper() not in label.upper() else label,
+            "height": height,
+            "ext": ext,
+            "size": "",
+            "kind": kind,
+            "direct_url": media_url,
+            "stream_url": f"/dl/hls/{tok}" if is_hls else f"/dl/stream/{tok}.{ext}",
+            "download_url": f"/dl/stream/{tok}.{ext}?dl=1",
+            "expires_at": int(time.time()) + TOKEN_TTL_SECONDS,
+        })
+
+    return {
+        "title": title,
+        "site": site,
+        "duration": 0,
+        "thumbnail": thumb,
+        "formats": qualities,
+        "qualities": qualities,
+    }
+
 def _is_xhamster_url(url: str) -> bool:
     host = (urlsplit(url).hostname or "").lower()
     return bool(_XH_HOST_RE.search(host)) or "xhamster" in host
@@ -2120,6 +2263,14 @@ def dl_extract(body: UrlRequest, request: Request) -> dict[str, Any]:
         except Exception as ks_err:
             logger.warning("Kuaishou direct extractor failed, falling back to yt-dlp: %s", ks_err)
 
+    if _is_mydesi_url(url):
+        try:
+            md_res = _extract_html_player_sources(url, base)
+            if md_res:
+                return _ensure_media_meta(md_res)
+        except Exception as md_err:
+            logger.warning("Mydesi direct extractor failed, falling back to yt-dlp: %s", md_err)
+
     if _is_xhamster_url(url):
         try:
             return _ensure_media_meta(_extract_xhamster_fallback(url, base))
@@ -2145,6 +2296,12 @@ def dl_extract(body: UrlRequest, request: Request) -> dict[str, Any]:
                 return _ensure_media_meta(_extract_xhamster_fallback(url, base))
             except Exception as xh_err:
                 raise HTTPException(422, f"xHamster extract failed: {str(xh_err)[:180]}")
+        try:
+            html_res = _extract_html_player_sources(url, base)
+            if html_res:
+                return _ensure_media_meta(html_res)
+        except Exception:
+            pass
         # Fallback: maybe the URL is a direct downloadable file (PDF/ZIP/APK/Image/Audio/Doc without file extension)
         probed = _probe_direct_or_cloud_file(url, base, require_non_html=True)
         if probed:
