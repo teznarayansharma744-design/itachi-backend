@@ -1,3 +1,5 @@
+import os
+os.environ.setdefault('DENO_V8_FLAGS', '--max-old-space-size=96')
 import time
 from collections import defaultdict
 from contextlib import asynccontextmanager
@@ -799,8 +801,8 @@ def _custom_thumb(url: str) -> bytes | None:
                         break
                 except Exception:
                     pass
-    if data:
-        if len(_thumb_cache) > 300:
+    if data and len(data) <= 262144:
+        if len(_thumb_cache) > 40:
             _thumb_cache.pop(next(iter(_thumb_cache)))
         _thumb_cache[url] = data
     return data

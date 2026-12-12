@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import base64
 import json
+import gc
 import logging
 import os
 import re
@@ -207,7 +208,19 @@ def _resolve_js_runtimes() -> dict[str, dict[str, str]]:
     return runtimes
 
 
+_ytdlp_sem = threading.Semaphore(1)
+
+
 def _run_yt_dlp(youtube_url: str) -> dict[str, Any]:
+    os.environ.setdefault("DENO_V8_FLAGS", "--max-old-space-size=96")
+    with _ytdlp_sem:
+        try:
+            return _run_yt_dlp_inner(youtube_url)
+        finally:
+            gc.collect()
+
+
+def _run_yt_dlp_inner(youtube_url: str) -> dict[str, Any]:
     cookie_path = _resolve_cookie_file()
     vid = youtube_id(youtube_url)
     # When cookies are NOT configured, try fast direct InnerTube first.
@@ -838,16 +851,20 @@ def backfill_missing_durations() -> int:
 
 
 def start_background_worker() -> None:
-    """Start the proactive background stream pre-warmer & duration backfill threads (idempotent)."""
+    """Hydrate cached streams from DB; only run heavy background yt-dlp prewarmer if ENABLE_STREAM_PREWARMER=1."""
     global _worker_thread
     with _worker_lock:
+        loaded = _hydrate_ram_from_db()
+        logger.info("Stream cache hydrated from DB (%d entries). Background prewarmer=%s",
+                    loaded, os.getenv("ENABLE_STREAM_PREWARMER", "0"))
+        if os.getenv("ENABLE_STREAM_PREWARMER", "0").strip() != "1":
+            return
         if _worker_thread and _worker_thread.is_alive():
             return
         _worker_stop.clear()
         _worker_wake.clear()
         _worker_thread = threading.Thread(target=_worker_loop, name="yt-stream-prewarmer", daemon=True)
         _worker_thread.start()
-        threading.Thread(target=backfill_missing_durations, name="yt-duration-backfill", daemon=True).start()
 
 
 def stop_background_worker() -> None:
