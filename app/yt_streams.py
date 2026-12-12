@@ -220,6 +220,14 @@ def _run_yt_dlp(youtube_url: str) -> dict[str, Any]:
             gc.collect()
 
 
+def _resolve_proxy() -> str:
+    return (
+        os.environ.get("YT_PROXY", "").strip()
+        or os.environ.get("DL_PROXY", "").strip()
+        or os.environ.get("HTTPS_PROXY", "").strip()
+    )
+
+
 def _run_yt_dlp_inner(youtube_url: str) -> dict[str, Any]:
     cookie_path = _resolve_cookie_file()
     vid = youtube_id(youtube_url)
@@ -256,7 +264,7 @@ def _run_yt_dlp_inner(youtube_url: str) -> dict[str, Any]:
             opts["extractor_args"] = {"youtube": {"player_client": clients}}
         if use_cookies and cookie_path:
             opts["cookiefile"] = cookie_path
-        proxy = os.environ.get("YT_PROXY", "").strip()
+        proxy = _resolve_proxy()
         if proxy:
             opts["proxy"] = proxy
         return opts
@@ -270,9 +278,10 @@ def _run_yt_dlp_inner(youtube_url: str) -> dict[str, Any]:
             ("tv+web (cookies+deno)", ["tv", "web"], True, True),
         ])
     attempts.extend([
-        ("tv_embedded (deno)", ["tv_embedded"], False, True),
         ("android_vr", ["android_vr"], False, False),
+        ("tv_embedded (deno)", ["tv_embedded"], False, True),
         ("ios", ["ios"], False, False),
+        ("web_embedded (deno)", ["web_embedded"], False, True),
         ("default (deno)", None, False, True),
     ])
 
@@ -298,100 +307,153 @@ def _run_yt_dlp_inner(youtube_url: str) -> dict[str, Any]:
 
 
 def _extract_via_innertube(video_id: str) -> dict[str, Any] | None:
-    """Direct YouTube InnerTube /youtubei/v1/player using modern ANDROID/IOS client headers."""
+    """Direct YouTube InnerTube /youtubei/v1/player using modern PO-token-resilient clients + DL_PROXY."""
     import urllib.request
 
     clients = [
+        (
+            "ANDROID_VR",
+            "28",
+            "1.61.48",
+            {
+                "clientName": "ANDROID_VR",
+                "clientVersion": "1.61.48",
+                "deviceMake": "Oculus",
+                "deviceModel": "Quest 3",
+                "osName": "Android",
+                "osVersion": "12L",
+                "androidSdkVersion": 32,
+                "hl": "en",
+                "gl": "IN",
+            },
+            "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+            False,
+        ),
+        (
+            "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
+            "85",
+            "2.0",
+            {"clientName": "TVHTML5_SIMPLY_EMBEDDED_PLAYER", "clientVersion": "2.0", "hl": "en", "gl": "IN"},
+            "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version",
+            True,
+        ),
+        (
+            "IOS",
+            "5",
+            "20.11.6",
+            {
+                "clientName": "IOS",
+                "clientVersion": "20.11.6",
+                "deviceMake": "Apple",
+                "deviceModel": "iPhone16,2",
+                "osName": "iPhone",
+                "osVersion": "18.3.2.22D82",
+                "hl": "en",
+                "gl": "IN",
+            },
+            "com.google.ios.youtube/20.11.6 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)",
+            False,
+        ),
+        (
+            "WEB_EMBEDDED_PLAYER",
+            "56",
+            "1.20250310.01.00",
+            {"clientName": "WEB_EMBEDDED_PLAYER", "clientVersion": "1.20250310.01.00", "hl": "en", "gl": "IN"},
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            True,
+        ),
         (
             "ANDROID",
             "3",
             "20.10.38",
             {"clientName": "ANDROID", "clientVersion": "20.10.38", "androidSdkVersion": 34, "hl": "en", "gl": "IN"},
             "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip",
-        ),
-        (
-            "IOS",
-            "5",
-            "20.10.4",
-            {"clientName": "IOS", "clientVersion": "20.10.4", "deviceMake": "Apple", "deviceModel": "iPhone16,2", "osName": "iPhone", "osVersion": "18.3.2.22D82", "hl": "en", "gl": "IN"},
-            "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)",
+            False,
         ),
     ]
-    for name, cid, cver, ctx, ua in clients:
-        try:
-            payload = {
-                "videoId": video_id,
-                "contentCheckOk": True,
-                "racyCheckOk": True,
-                "context": {"client": ctx},
-            }
-            req = urllib.request.Request(
-                "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
-                data=json.dumps(payload).encode("utf-8"),
-                headers={
-                    "Content-Type": "application/json",
-                    "User-Agent": ua,
-                    "X-YouTube-Client-Name": cid,
-                    "X-YouTube-Client-Version": cver,
-                    "Origin": "https://www.youtube.com",
-                },
-            )
-            proxy = os.environ.get("YT_PROXY", "").strip()
-            opener = (
-                urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
-                if proxy else urllib.request.build_opener()
-            )
-            with opener.open(req, timeout=15) as resp:
-                data = json.loads(resp.read().decode("utf-8", "ignore"))
-            sd = data.get("streamingData") or {}
-            raw_fmts = (sd.get("formats") or []) + (sd.get("adaptiveFormats") or [])
-            fmts = []
-            for f in raw_fmts:
-                u = f.get("url")
-                if not u:
-                    continue
-                mime = (f.get("mimeType") or "").lower()
-                is_vid = mime.startswith("video/")
-                is_aud = mime.startswith("audio/")
-                ext = "mp4" if "mp4" in mime else ("webm" if "webm" in mime else ("m4a" if is_aud else "mp4"))
-                has_both = is_vid and ("mp4a" in mime or "opus" in mime or f.get("audioQuality"))
-                vcodec = "avc1" if ("avc" in mime or (is_vid and "av01" not in mime)) else ("av01" if is_vid else "none")
-                acodec = "mp4a" if (is_aud or has_both) else "none"
-                fmts.append({
-                    "url": u,
-                    "protocol": "https",
-                    "vcodec": vcodec,
-                    "acodec": acodec,
-                    "ext": ext,
-                    "height": int(f.get("height") or 0),
-                    "fps": int(f.get("fps") or 0),
-                    "tbr": float(f.get("bitrate") or 0) / 1000.0,
-                    "abr": float(f.get("bitrate") or 0) / 1000.0 if is_aud else 0.0,
-                    "filesize": int(f.get("contentLength") or 0),
-                })
-            if not fmts and sd.get("hlsManifestUrl"):
-                fmts.append({
-                    "url": sd["hlsManifestUrl"],
-                    "protocol": "m3u8_native",
-                    "vcodec": "avc1",
-                    "acodec": "mp4a",
-                    "ext": "mp4",
-                    "height": 720,
-                    "fps": 30,
-                    "tbr": 1500,
-                })
-            if fmts:
-                vd = data.get("videoDetails") or {}
-                return {
-                    "title": vd.get("title") or "YouTube Video",
-                    "duration": int(vd.get("lengthSeconds") or 0),
-                    "thumbnail": f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg",
-                    "formats": fmts,
-                }
-        except Exception as exc:
-            logger.warning("InnerTube [%s] failed for %s: %s", name, video_id, exc)
-    return None
 
+    proxy = _resolve_proxy()
+    proxy_modes = [True, False] if proxy else [False]
+
+    for use_px in proxy_modes:
+        opener = (
+            urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+            if (use_px and proxy) else urllib.request.build_opener()
+        )
+        for name, cid, cver, ctx, ua, is_embed in clients:
+            try:
+                context_obj: dict[str, Any] = {"client": ctx}
+                if is_embed:
+                    context_obj["thirdParty"] = {"embedUrl": "https://www.youtube.com/"}
+                payload = {
+                    "videoId": video_id,
+                    "contentCheckOk": True,
+                    "racyCheckOk": True,
+                    "context": context_obj,
+                }
+                req = urllib.request.Request(
+                    "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "User-Agent": ua,
+                        "X-YouTube-Client-Name": cid,
+                        "X-YouTube-Client-Version": cver,
+                        "Origin": "https://www.youtube.com",
+                    },
+                )
+                with opener.open(req, timeout=14) as resp:
+                    data = json.loads(resp.read().decode("utf-8", "ignore"))
+                sd = data.get("streamingData") or {}
+                raw_fmts = (sd.get("formats") or []) + (sd.get("adaptiveFormats") or [])
+                fmts = []
+                for f in raw_fmts:
+                    u = f.get("url")
+                    if not u:
+                        continue
+                    mime = str(f.get("mimeType") or "")
+                    is_video = mime.startswith("video/")
+                    is_audio = mime.startswith("audio/")
+                    if not is_video and not is_audio:
+                        continue
+                    ext = "mp4" if "mp4" in mime else ("webm" if "webm" in mime else ("m4a" if is_audio else "mp4"))
+                    has_audio = is_audio or ("mp4a" in mime) or ("opus" in mime) or bool(f.get("audioQuality"))
+                    fmts.append({
+                        "url": u,
+                        "protocol": "https",
+                        "ext": ext,
+                        "height": f.get("height") or 0,
+                        "fps": f.get("fps") or 30,
+                        "tbr": (f.get("bitrate") or 0) / 1000.0,
+                        "filesize": int(f["contentLength"]) if str(f.get("contentLength") or "").isdigit() else None,
+                        "vcodec": mime.split("codecs=")[-1].strip('"') if is_video else "none",
+                        "acodec": mime.split("codecs=")[-1].strip('"') if has_audio else "none",
+                    })
+                hls_url = str(sd.get("hlsManifestUrl") or "").strip()
+                if not fmts and hls_url.startswith("http"):
+                    fmts.append({
+                        "url": hls_url,
+                        "protocol": "m3u8_native",
+                        "ext": "mp4",
+                        "height": 720,
+                        "fps": 30,
+                        "tbr": 2500.0,
+                        "vcodec": "avc1",
+                        "acodec": "mp4a",
+                    })
+                if fmts:
+                    vd = data.get("videoDetails") or {}
+                    return {
+                        "id": video_id,
+                        "title": vd.get("title") or "YouTube Video",
+                        "duration": int(vd.get("lengthSeconds") or 0),
+                        "thumbnail": f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg",
+                        "formats": fmts,
+                        "http_headers": {"User-Agent": ua},
+                    }
+            except Exception as exc:
+                logger.debug("InnerTube [%s] (proxy=%s) failed for %s: %s", name, use_px, video_id, exc)
+    return None
 
 def _extract_sync(youtube_url: str, video_id: str) -> dict[str, Any]:
     info = _run_yt_dlp(youtube_url)

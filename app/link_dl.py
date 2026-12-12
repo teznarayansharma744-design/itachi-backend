@@ -1053,8 +1053,52 @@ def _is_kuaishou_url(url: str) -> bool:
     return any(h in host for h in ("kuaishou.com", "gifshow.com", "chenzhongtech.com", "kwai.com"))
 
 
+def _resolve_tiktok_shortlink(url: str) -> tuple[str, str]:
+    """Resolve vt.tiktok.com / vm.tiktok.com / tiktok.com/t/ short links to canonical URL + video_id."""
+    vid_re = re.compile(r"/(?:video|photo)/(\d{15,22})")
+    m = vid_re.search(url)
+    if m:
+        return url, m.group(1)
+
+    resolved = url
+    hdrs = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    }
+    for use_px in ((True, False) if _proxy_url() else (False,)):
+        try:
+            r = _cffi_request("GET", url, use_proxy=use_px, headers=hdrs, allow_redirects=True, timeout=14)
+            final_u = str(getattr(r, "url", None) or url)
+            if final_u.startswith("http"):
+                resolved = final_u
+                m2 = vid_re.search(resolved)
+                if m2:
+                    return resolved, m2.group(1)
+                if r.text:
+                    m3 = vid_re.search(r.text)
+                    if m3:
+                        return resolved, m3.group(1)
+                break
+        except Exception:
+            continue
+    return resolved, ""
+
+
 def _extract_tiktok_tikwm(url: str, base_url: str) -> dict[str, Any]:
-    """Fast watermark-free HD TikTok extractor via TikWM POST API (direct, 0 MB server disk)."""
+    """
+    Multi-tier watermark-free HD TikTok extractor (0 MB server disk, India-ISP-safe):
+    1. Resolves short links (vt.tiktok.com / vm.tiktok.com / tiktok.com/t/).
+    2. Tier 1: TikWM POST + GET API with 1.15s rate-limit retry (direct + DL_PROXY).
+    3. Tier 2: TikTok Mobile Feed API (/aweme/v1/feed/?aweme_id=...) when video_id is known.
+    4. Tier 3: TikTok Web __UNIVERSAL_DATA_FOR_REHYDRATION__ / SIGI_STATE HTML scrape.
+    All returned URLs route through Render signed stream proxy so ISP-blocked CDNs play smoothly.
+    """
+    resolved_url, video_id = _resolve_tiktok_shortlink(url)
+    target_url = resolved_url or url
+
     hdrs = {
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -1064,28 +1108,155 @@ def _extract_tiktok_tikwm(url: str, base_url: str) -> dict[str, Any]:
         "Origin": "https://www.tikwm.com",
         "Referer": "https://www.tikwm.com/",
     }
-    payload: dict[str, Any] = {}
-    for use_px in (False, True):
-        if use_px and not _proxy_url():
-            continue
-        try:
-            r = _cffi_request(
-                "POST",
-                "https://www.tikwm.com/api/",
-                use_proxy=use_px,
-                headers=hdrs,
-                data={"url": url, "hd": "1"},
-                timeout=18,
-            )
-            j = json.loads(r.text) if r.text else {}
-            if isinstance(j, dict) and j.get("code") == 0 and isinstance(j.get("data"), dict):
-                payload = j
-                break
-        except Exception:
-            continue
 
+    payload: dict[str, Any] = {}
+    proxy_modes = (False, True) if _proxy_url() else (False,)
+
+    # --- Tier 1: TikWM POST + GET (with rate-limit retry) ---
+    for use_px in proxy_modes:
+        for method in ("POST", "GET"):
+            for attempt in range(2):
+                try:
+                    if method == "POST":
+                        r = _cffi_request(
+                            "POST",
+                            "https://www.tikwm.com/api/",
+                            use_proxy=use_px,
+                            headers=hdrs,
+                            data={"url": target_url, "hd": "1"},
+                            timeout=18,
+                        )
+                    else:
+                        q_u = f"https://www.tikwm.com/api/?url={quote(target_url, safe='')}&hd=1"
+                        r = _cffi_request(
+                            "GET",
+                            q_u,
+                            use_proxy=use_px,
+                            headers=hdrs,
+                            timeout=18,
+                        )
+                    j = json.loads(r.text) if r.text else {}
+                    if isinstance(j, dict) and j.get("code") == 0 and isinstance(j.get("data"), dict):
+                        payload = j
+                        break
+                    msg = str(j.get("msg") or "").lower() if isinstance(j, dict) else ""
+                    if attempt == 0 and ("limit" in msg or "second" in msg or j.get("code") == -1):
+                        time.sleep(1.15)
+                        continue
+                    break
+                except Exception:
+                    break
+            if payload:
+                break
+        if payload:
+            break
+
+    # --- Tier 2: TikTok Mobile Feed API (aweme/v1/feed) ---
+    if not payload and video_id:
+        feed_hosts = (
+            "https://api16-normal-c-useast1a.tiktokv.com",
+            "https://api22-normal-c-alisg.tiktokv.com",
+        )
+        feed_hdrs = {
+            "User-Agent": "com.zhiliaoapp.musically/2023405030 (Linux; U; Android 13; en_US; Pixel 7; Build/TQ3A.230901.001)",
+            "Accept": "application/json",
+        }
+        for host in feed_hosts:
+            for use_px in ((True, False) if _proxy_url() else (False,)):
+                try:
+                    r = _cffi_request(
+                        "GET",
+                        f"{host}/aweme/v1/feed/?aweme_id={video_id}",
+                        use_proxy=use_px,
+                        headers=feed_hdrs,
+                        timeout=15,
+                    )
+                    j = json.loads(r.text) if r.text else {}
+                    aweme_list = j.get("aweme_list") if isinstance(j, dict) else None
+                    if not isinstance(aweme_list, list):
+                        continue
+                    item = None
+                    for cand in aweme_list:
+                        if isinstance(cand, dict) and str(cand.get("aweme_id") or "") == video_id:
+                            item = cand
+                            break
+                    if not item and aweme_list and isinstance(aweme_list[0], dict):
+                        item = aweme_list[0]
+                    if not isinstance(item, dict):
+                        continue
+                    vid_obj = item.get("video") if isinstance(item.get("video"), dict) else {}
+                    play_urls = ((vid_obj.get("play_addr") or {}).get("url_list")) or []
+                    dl_urls = ((vid_obj.get("download_addr") or {}).get("url_list")) or []
+                    best_u = next((str(u) for u in play_urls if isinstance(u, str) and u.startswith("http")), "")
+                    wm_u = next((str(u) for u in dl_urls if isinstance(u, str) and u.startswith("http")), "")
+                    music_urls = (((item.get("music") or {}).get("play_url") or {}).get("url_list")) or []
+                    music_u = next((str(u) for u in music_urls if isinstance(u, str) and u.startswith("http")), "")
+                    cover_urls = ((vid_obj.get("origin_cover") or vid_obj.get("cover") or {}).get("url_list")) or []
+                    cover_u = next((str(u) for u in cover_urls if isinstance(u, str) and u.startswith("http")), "")
+                    if best_u or wm_u:
+                        title_f = str(item.get("desc") or "TikTok Video").strip()[:120] or "TikTok Video"
+                        dur_ms = int(vid_obj.get("duration") or 0)
+                        dur_s = dur_ms // 1000 if dur_ms > 1000 else dur_ms
+                        s_hdrs = {"User-Agent": hdrs["User-Agent"], "Referer": "https://www.tiktok.com/"}
+                        qs_f: list[dict[str, Any]] = []
+                        if best_u:
+                            su, du, exp = _register_token(base_url, best_u, s_hdrs, title_f, "mp4")
+                            qs_f.append({
+                                "format_id": "tt_feed_hd",
+                                "label": "HD No-Watermark",
+                                "ext": "mp4",
+                                "size": "",
+                                "kind": "combined",
+                                "direct_url": su,
+                                "stream_url": su,
+                                "download_url": du,
+                                "expires_at": exp,
+                                "expires_in": DL_EXPIRE_SECONDS,
+                            })
+                        if wm_u and wm_u != best_u:
+                            su, du, exp = _register_token(base_url, wm_u, s_hdrs, title_f, "mp4")
+                            qs_f.append({
+                                "format_id": "tt_feed_wm",
+                                "label": "Original MP4",
+                                "ext": "mp4",
+                                "size": "",
+                                "kind": "combined",
+                                "direct_url": su,
+                                "stream_url": su,
+                                "download_url": du,
+                                "expires_at": exp,
+                                "expires_in": DL_EXPIRE_SECONDS,
+                            })
+                        if music_u:
+                            su, du, exp = _register_token(base_url, music_u, s_hdrs, title_f, "mp3")
+                            qs_f.append({
+                                "format_id": "tt_feed_audio",
+                                "label": "Audio Only",
+                                "ext": "mp3",
+                                "size": "",
+                                "kind": "audio",
+                                "direct_url": su,
+                                "stream_url": su,
+                                "download_url": du,
+                                "expires_at": exp,
+                                "expires_in": DL_EXPIRE_SECONDS,
+                            })
+                        return {
+                            "title": title_f,
+                            "site": "TikTok",
+                            "media_type": "video",
+                            "file_ext": "mp4",
+                            "duration": dur_s,
+                            "thumbnail": cover_u,
+                            "storage_mb": 0,
+                            "expires_in": DL_EXPIRE_SECONDS,
+                            "qualities": qs_f,
+                        }
+                except Exception:
+                    continue
+
+    # --- Tier 3: TikTok Web HTML rehydration scrape ---
     if not payload:
-        # Fallback 2: direct TikTok web page __UNIVERSAL_DATA_FOR_REHYDRATION__ scrape
         try:
             tt_hdrs = {
                 "User-Agent": hdrs["User-Agent"],
@@ -1096,7 +1267,17 @@ def _extract_tiktok_tikwm(url: str, base_url: str) -> dict[str, Any]:
             tt_ck = cookies_vault.get_cookie_header("tiktok")
             if tt_ck:
                 tt_hdrs["Cookie"] = tt_ck
-            html, _ = _direct_get_text_with_url(url, tt_hdrs, timeout=20)
+            html = ""
+            for use_px in ((True, False) if _proxy_url() else (False,)):
+                try:
+                    r_h = _cffi_request("GET", target_url, use_proxy=use_px, headers=tt_hdrs, allow_redirects=True, timeout=18)
+                    if r_h.text and len(r_h.text) > 1000:
+                        html = r_h.text
+                        break
+                except Exception:
+                    continue
+            if not html:
+                html, _ = _direct_get_text_with_url(target_url, tt_hdrs, timeout=20)
             m_re = re.search(
                 r"""<script[^>]+id=["']__UNIVERSAL_DATA_FOR_REHYDRATION__["'][^>]*>(.*?)</script>""",
                 html,
@@ -1139,7 +1320,7 @@ def _extract_tiktok_tikwm(url: str, base_url: str) -> dict[str, Any]:
                                 "ext": "mp4",
                                 "size": "",
                                 "kind": "combined",
-                                "direct_url": play_u,
+                                "direct_url": s_u,
                                 "stream_url": s_u,
                                 "download_url": d_u,
                                 "expires_at": exp,
@@ -1148,7 +1329,8 @@ def _extract_tiktok_tikwm(url: str, base_url: str) -> dict[str, Any]:
                         }
         except Exception as tt_html_err:
             logger.warning("TikTok HTML rehydration fallback failed: %s", tt_html_err)
-        raise RuntimeError("TikWM and TikTok web fallback returned no data")
+        raise RuntimeError("TikWM, TikTok feed API, and web fallback returned no data")
+
     d = payload["data"]
     title = str(d.get("title") or "TikTok Video").strip()
     duration = int(d.get("duration") or 0)
@@ -1176,13 +1358,14 @@ def _extract_tiktok_tikwm(url: str, base_url: str) -> dict[str, Any]:
             return
         seen.add(su)
         s_url, dl_url, exp = _register_token(base_url, su, stream_hdrs, title, ext)
+        # Use Render proxy URL for direct_url too so Indian ISPs never block tiktokcdn.com
         qualities.append({
             "format_id": fid,
             "label": label,
             "ext": ext,
             "size": _fmt_size(size_bytes),
             "kind": kind,
-            "direct_url": su,
+            "direct_url": s_url,
             "stream_url": s_url,
             "download_url": dl_url,
             "expires_at": exp,
@@ -1213,7 +1396,6 @@ def _extract_tiktok_tikwm(url: str, base_url: str) -> dict[str, Any]:
         "expires_in": DL_EXPIRE_SECONDS,
         "qualities": qualities,
     }
-
 
 def _extract_telegram_embed(url: str, base_url: str) -> dict[str, Any]:
     """Extract direct MP4/photo from public Telegram post links (t.me/channel/id)."""
@@ -1798,8 +1980,14 @@ def _extract_youtube_via_yt_streams(url: str, base_url: str) -> dict[str, Any] |
     }
     raw_audio = str(data.get("audio_url") or "").strip()
     signed_audio = ""
+    signed_audio_dl = ""
+    signed_audio_exp = 0
     if raw_audio.startswith("http"):
-        signed_audio, _, _ = _register_token(base_url, raw_audio, yt_hdrs, title, "m4a")
+        signed_audio, signed_audio_dl, signed_audio_exp = _register_token(base_url, raw_audio, yt_hdrs, title, "m4a")
+
+    # When Render extracted via DL_PROXY / YT_PROXY, GoogleVideo URLs are IP-bound to the proxy;
+    # prefer our signed stream_url so the phone never hits 403 IP-mismatch.
+    use_proxy_as_direct = bool(_proxy_url() or os.environ.get("YT_PROXY", "").strip())
 
     qualities: list[dict[str, Any]] = []
     for idx, st in enumerate(data.get("streams") or []):
@@ -1818,10 +2006,23 @@ def _extract_youtube_via_yt_streams(url: str, base_url: str) -> dict[str, Any] |
             "ext": ext,
             "size": str(st.get("size") or ""),
             "kind": kind,
-            "direct_url": su,
+            "direct_url": s_url if (use_proxy_as_direct or is_hls) else su,
             "stream_url": s_url,
             "download_url": dl_url,
             "expires_at": exp,
+            "expires_in": DL_EXPIRE_SECONDS,
+        })
+    if signed_audio:
+        qualities.append({
+            "format_id": "yt_audio_m4a",
+            "label": "Audio Only (M4A)",
+            "ext": "m4a",
+            "size": "",
+            "kind": "audio",
+            "direct_url": signed_audio if use_proxy_as_direct else raw_audio,
+            "stream_url": signed_audio,
+            "download_url": signed_audio_dl,
+            "expires_at": signed_audio_exp,
             "expires_in": DL_EXPIRE_SECONDS,
         })
     if not qualities:
